@@ -66,7 +66,7 @@ class ConversationStore:
                 (
                     state.user_id,
                     state.conversation_id,
-                    payload,
+                    payload,  
                     state.updated_at.isoformat(),
                 ),
             )

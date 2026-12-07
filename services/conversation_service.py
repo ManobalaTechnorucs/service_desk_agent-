@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 
 from database.conversation_store import ConversationStore
 from schemas.issue_schema import ConversationState, ConversationTurn
+from security.sanitizer import redact_sensitive_data
 
 
 class ConversationService:
@@ -42,8 +43,9 @@ class ConversationService:
         role: str,
         content: str,
     ) -> ConversationState:
-        """Append a message turn and persist state."""
-        state.history.append(ConversationTurn(role=role, content=content))  # type: ignore[arg-type]
+        """Append a redacted message turn and persist state."""
+        safe_content = redact_sensitive_data(content)
+        state.history.append(ConversationTurn(role=role, content=safe_content))  # type: ignore[arg-type]
         state.updated_at = datetime.now(timezone.utc)
         self.store.save(state)
         return state

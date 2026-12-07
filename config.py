@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     """Typed application settings loaded from environment variables or .env."""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=str(PROJECT_ROOT / ".env"),
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -69,6 +69,11 @@ class Settings(BaseSettings):
     retrieval_top_k: int = 8
     rerank_top_n: int = 4
     min_relevance_threshold: float = 0.35
+
+    # Security & API Protection
+    api_auth_key: str = ""
+    rate_limit_requests_per_minute: int = 30
+    cors_allowed_origins: str = ""
 
     log_level: str = "INFO"
 

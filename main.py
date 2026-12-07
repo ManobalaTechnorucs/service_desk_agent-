@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from agents.issue_understanding import IssueUnderstandingService
@@ -18,6 +19,8 @@ from rag.reranker import DocumentReranker
 from rag.retriever import HybridRetriever
 from rag.solution_validator import SolutionValidator
 from rag.vector_store import ChromaVectorStore
+from security.auth import resolve_authorized_groups, verify_api_key
+from security.rate_limiter import SlidingWindowRateLimiter
 from services.conversation_service import ConversationService
 from services.ticket_service import TicketService
 from tools.knowledge_search import KnowledgeSearchTool
@@ -83,9 +86,9 @@ def build_agent(settings: Settings | None = None) -> ServiceDeskAgent:
 
 
 class ChatRequest(BaseModel):
-    user_id: str = Field(..., min_length=1)
-    conversation_id: str = Field(..., min_length=1)
-    message: str = Field(..., min_length=1)
+    user_id: str = Field(..., min_length=1, max_length=128)
+    conversation_id: str = Field(..., min_length=1, max_length=128)
+    message: str = Field(..., min_length=1, max_length=4000)
     user_access_groups: list[str] = Field(default_factory=lambda: ["all_employees"])
 
 
@@ -97,8 +100,30 @@ class ChatResponse(BaseModel):
     document_ids: list[str] | None = None
 
 
-app = FastAPI(title="Bilingual AI Service Desk Agent", version="0.1.0")
+app = FastAPI(title="Bilingual AI Service Desk Agent", version="0.2.0")
 _agent_instance: ServiceDeskAgent | None = None
+_rate_limiter: SlidingWindowRateLimiter | None = None
+
+_cfg = get_settings()
+if _cfg.cors_allowed_origins.strip():
+    origins = [o.strip() for o in _cfg.cors_allowed_origins.split(",") if o.strip()]
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST"],
+        allow_headers=["Authorization", "Content-Type", "X-API-Key"],
+    )
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response: Response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
 
 
 def get_agent() -> ServiceDeskAgent:
@@ -108,6 +133,23 @@ def get_agent() -> ServiceDeskAgent:
     return _agent_instance
 
 
+def get_rate_limiter() -> SlidingWindowRateLimiter:
+    global _rate_limiter
+    if _rate_limiter is None:
+        _rate_limiter = SlidingWindowRateLimiter(
+            max_requests=get_settings().rate_limit_requests_per_minute,
+            window_seconds=60,
+        )
+    return _rate_limiter
+
+
+def require_auth(
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
+) -> bool:
+    return verify_api_key(get_settings(), x_api_key=x_api_key, authorization=authorization)
+
+
 @app.get("/health")
 async def health_check() -> dict[str, str]:
     settings = get_settings()
@@ -115,17 +157,37 @@ async def health_check() -> dict[str, str]:
         "status": "ok",
         "mock_ticketing": str(settings.mock_ticketing_enabled).lower(),
         "azure_openai_configured": str(settings.has_azure_openai_chat).lower(),
+        "auth_enforced": str(bool(settings.api_auth_key.strip())).lower(),
     }
 
 
 @app.post("/chat", response_model=ChatResponse)
-async def chat_endpoint(payload: ChatRequest) -> ChatResponse:
+async def chat_endpoint(
+    payload: ChatRequest,
+    request: Request,
+    _auth: bool = Depends(require_auth),
+) -> ChatResponse:
+    limiter = get_rate_limiter()
+    client_ip = request.client.host if request.client else "unknown"
+    rate_key = f"{payload.user_id}:{client_ip}"
+    if not limiter.allow(rate_key):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Rate limit exceeded. Please wait before sending more requests.",
+        )
+
+    settings = get_settings()
+    safe_groups = resolve_authorized_groups(
+        payload.user_access_groups,
+        allow_privileged_groups=bool(settings.api_auth_key.strip()),
+    )
+
     agent = get_agent()
     result = await agent.handle_message(
         user_id=payload.user_id,
         conversation_id=payload.conversation_id,
         message=payload.message,
-        user_access_groups=payload.user_access_groups,
+        user_access_groups=safe_groups,
     )
     return ChatResponse(
         reply=result.reply,

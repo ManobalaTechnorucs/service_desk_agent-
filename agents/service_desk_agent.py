@@ -15,6 +15,7 @@ from rag.solution_validator import SolutionValidator
 from schemas.issue_schema import ConversationState, ExtractedIssue, MessageIntent
 from schemas.retrieval_schema import RetrievedChunk
 from schemas.ticket_schema import TicketResponse
+from security.sanitizer import contains_sensitive_secret, redact_sensitive_data, sanitize_untrusted_document
 from services.conversation_service import ConversationService
 from tools.knowledge_search import KnowledgeSearchTool
 from tools.ticket_creation import TicketCreationTool
@@ -69,10 +70,23 @@ class ServiceDeskAgent:
             conversation_id=conversation_id,
             user_access_groups=user_access_groups,
         )
-        self.conversation_service.append_turn(state, "user", message)
+        safe_message = redact_sensitive_data(message)
+        self.conversation_service.append_turn(state, "user", safe_message)
 
-        issue = await self.issue_understanding.analyze(message, state)
+        issue = await self.issue_understanding.analyze(safe_message, state)
         state.preferred_language = issue.preferred_response_language
+
+        if contains_sensitive_secret(message):
+            lang = issue.preferred_response_language
+            warn_reply = (
+                "⚠️ يرجى عدم مشاركة كلمات المرور أو رموز التحقق (OTP) أو مفاتيح الوصول هنا. تم حجب البيانات الحساسة لحماية حسابك.\n"
+                "يرجى وصف المشكلة التقنية دون إدراج أي بيانات سرية."
+                if lang == "ar"
+                else "⚠️ Please never share passwords, OTPs, or secret tokens in chat. Sensitive credentials were automatically redacted for your protection.\n"
+                "Please describe your IT issue without including any secrets."
+            )
+            self.conversation_service.append_turn(state, "assistant", warn_reply)
+            return AgentTurnResult(reply=warn_reply, preferred_language=lang, action_taken="blocked_sensitive_secret")
 
         if issue.is_new_topic:
             self.conversation_service.reset_topic_for_new_issue(state)
@@ -275,7 +289,7 @@ class ServiceDeskAgent:
                         "document_id": c.metadata.document_id,
                         "title": c.metadata.title,
                         "source_url": c.metadata.source_url or c.metadata.source_path,
-                        "content_untrusted_data": c.content,
+                        "content_untrusted_data": sanitize_untrusted_document(c.content),
                     }
                     for c in chunks[:2]
                 ]

@@ -8,6 +8,7 @@ from typing import Protocol
 import structlog
 
 from schemas.ticket_schema import TicketRequest, TicketResponse
+from security.sanitizer import redact_sensitive_data
 
 logger = structlog.get_logger(__name__)
 
@@ -50,7 +51,14 @@ class TicketService:
             request.conversation_reference,
             request.subject,
         )
-        enriched_request = request.model_copy(update={"idempotency_key": idem_key})
+        enriched_request = request.model_copy(
+            update={
+                "idempotency_key": idem_key,
+                "subject": redact_sensitive_data(request.subject),
+                "description": redact_sensitive_data(request.description),
+                "original_user_message": redact_sensitive_data(request.original_user_message),
+            }
+        )
 
         if idem_key in self._recent_tickets:
             existing = self._recent_tickets[idem_key]
