@@ -1,0 +1,129 @@
+"""Application configuration and startup validation."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+import structlog
+from pydantic import Field, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = structlog.get_logger(__name__)
+PROJECT_ROOT = Path(__file__).resolve().parent
+
+
+class Settings(BaseSettings):
+    """Typed application settings loaded from environment variables or .env."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # Azure OpenAI
+    azure_openai_endpoint: str = ""
+    azure_openai_api_key: str = ""
+    azure_openai_api_version: str = "2024-10-21"
+    azure_openai_chat_deployment: str = ""
+    azure_openai_embedding_deployment: str = ""
+
+    # Local embedding fallback
+    local_embedding_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    use_local_embeddings: bool = True
+
+    # ChromaDB
+    chroma_db_path: Path = Field(default=PROJECT_ROOT / "data" / "chroma_db")
+    chroma_collection: str = "service_desk_kb"
+
+    # ManageEngine ServiceDesk Plus
+    manageengine_deployment_type: Literal["cloud", "on_premises", ""] = "cloud"
+    manageengine_base_url: str = ""
+    manageengine_client_id: str = ""
+    manageengine_client_secret: str = ""
+    manageengine_refresh_token: str = ""
+    manageengine_api_key: str = ""
+
+    mock_ticketing_enabled: bool = True
+
+    # Persistence
+    database_url: str = f"sqlite:///{(PROJECT_ROOT / 'data' / 'conversations.db').as_posix()}"
+
+    # Microsoft Teams (Phase 5)
+    teams_app_id: str = ""
+    teams_app_password: str = ""
+
+    # Stack Exchange (Super User) Document Retrieval
+    stackexchange_enabled: bool = True
+    stackexchange_base_url: str = "https://api.stackexchange.com/2.3"
+    stackexchange_site: str = "superuser"
+    stackexchange_api_key: str = ""
+    stackexchange_max_results: int = 3
+
+    # Retrieval tuning
+    chunk_size_tokens: int = 500
+    chunk_overlap_tokens: int = 100
+    retrieval_top_k: int = 8
+    rerank_top_n: int = 4
+    min_relevance_threshold: float = 0.35
+
+    log_level: str = "INFO"
+
+    @property
+    def has_azure_openai_chat(self) -> bool:
+        return bool(
+            self.azure_openai_endpoint
+            and self.azure_openai_api_key
+            and self.azure_openai_chat_deployment
+        )
+
+    @property
+    def has_azure_openai_embeddings(self) -> bool:
+        return bool(
+            self.azure_openai_endpoint
+            and self.azure_openai_api_key
+            and self.azure_openai_embedding_deployment
+        )
+
+    @model_validator(mode="after")
+    def validate_startup_configuration(self) -> "Settings":
+        """Validate deployment-specific credential requirements at startup."""
+        if not self.mock_ticketing_enabled:
+            if not self.manageengine_base_url:
+                raise ValueError(
+                    "MANAGEENGINE_BASE_URL is required when MOCK_TICKETING_ENABLED=false."
+                )
+            if self.manageengine_deployment_type == "cloud":
+                missing = [
+                    name
+                    for name, val in [
+                        ("MANAGEENGINE_CLIENT_ID", self.manageengine_client_id),
+                        ("MANAGEENGINE_CLIENT_SECRET", self.manageengine_client_secret),
+                        ("MANAGEENGINE_REFRESH_TOKEN", self.manageengine_refresh_token),
+                    ]
+                    if not val
+                ]
+                if missing:
+                    raise ValueError(
+                        f"Missing ManageEngine Cloud credentials: {', '.join(missing)}"
+                    )
+            elif self.manageengine_deployment_type == "on_premises":
+                if not self.manageengine_api_key:
+                    raise ValueError(
+                        "MANAGEENGINE_API_KEY is required for on_premises ManageEngine deployment."
+                    )
+            else:
+                raise ValueError(
+                    "MANAGEENGINE_DEPLOYMENT_TYPE must be 'cloud' or 'on_premises' when mocking is disabled."
+                )
+        return self
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached application settings instance."""
+    settings = Settings()
+    settings.chroma_db_path.mkdir(parents=True, exist_ok=True)
+    return settings
