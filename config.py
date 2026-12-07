@@ -45,6 +45,7 @@ class Settings(BaseSettings):
     manageengine_client_secret: str = ""
     manageengine_refresh_token: str = ""
     manageengine_api_key: str = ""
+    manageengine_default_requester: str = ""
 
     mock_ticketing_enabled: bool = True
 
