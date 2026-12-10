@@ -108,15 +108,21 @@ async def test_conversation_memory_topic_switch_and_isolation(tmp_path: Path) ->
     )
     assert t1.action_taken == "provide_solution"
 
-    # Turn 2: Solution failed -> escalate to ticket
+    # Turn 2: Solution failed -> prepares confirmation draft
     t2 = await agent.handle_message(
         user_id="mem_user_a",
         conversation_id="shared_conv",
         message="I already tried those steps and it is still not working",
     )
-    assert t2.action_taken == "ticket_created_after_failure"
-    assert t2.ticket is not None and t2.ticket.success is True
-    assert t2.ticket.ticket_id is not None
+    assert t2.action_taken == "pending_ticket_confirmation"
+    t2_confirm = await agent.handle_message(
+        user_id="mem_user_a",
+        conversation_id="shared_conv",
+        message="Yes, please submit it",
+    )
+    assert t2_confirm.action_taken == "create_ticket"
+    assert t2_confirm.ticket is not None and t2_confirm.ticket.success is True
+    assert t2_confirm.ticket.ticket_id is not None
 
     # Turn 3: Topic switch to Outlook
     t3 = await agent.handle_message(
@@ -140,27 +146,53 @@ async def test_conversation_memory_topic_switch_and_isolation(tmp_path: Path) ->
 async def test_solution_relevance_ticket_accuracy_and_duplicate_prevention(tmp_path: Path) -> None:
     agent, ticket_service = _build_live_semantic_agent(tmp_path)
 
-    # Issue not in KB -> must NOT hallucinate a solution; must create ticket accurately
+    # Issue not in KB -> must NOT hallucinate a solution; must prepare ticket draft for confirmation
     res = await agent.handle_message(
         user_id="tkt_user",
         conversation_id="tkt_c1",
         message="SAP ERP throws authorization error 403 on the finance module",
     )
-    assert res.action_taken == "create_ticket"
-    assert res.ticket is not None
-    assert res.ticket.success is True
-    assert res.ticket.ticket_id is not None
-    assert "SAP" in res.ticket.subject or "403" in res.ticket.subject or "finance" in res.ticket.subject.lower()
+    assert res.action_taken == "pending_ticket_confirmation"
+    assert res.ticket is None
+    assert res.ticket_draft is not None
+    assert "SAP" in res.ticket_draft.subject or "403" in res.ticket_draft.subject or "finance" in res.ticket_draft.subject.lower()
+
+    confirmed = await agent.handle_message(
+        user_id="tkt_user",
+        conversation_id="tkt_c1",
+        message="Confirm & Send",
+    )
+    assert confirmed.action_taken == "create_ticket"
+    assert confirmed.ticket is not None
+    assert confirmed.ticket.success is True
+    assert confirmed.ticket.ticket_id is not None
 
     # Duplicate ticket prevention via TicketService idempotency
+    from datetime import datetime, timedelta, timezone
+    from schemas.ticket_schema import TicketDraft, TicketLifecycleState
+
+    now = datetime.now(timezone.utc)
+    dup_draft = TicketDraft(
+        draft_id="DRAFT-SEM-DUP",
+        version=1,
+        lifecycle_state=TicketLifecycleState.CONFIRMED,
+        subject="SAP ERP authorization error 403",
+        description="Cannot access finance module.",
+        requester="tkt_user@company.local",
+        conversation_reference="tkt_dup_conv",
+        confirmed_version=1,
+        created_at=now,
+        expires_at=now + timedelta(minutes=15),
+    )
     dup_req = TicketRequest(
         subject="SAP ERP authorization error 403",
         description="Cannot access finance module.",
         requester="tkt_user@company.local",
         conversation_reference="tkt_dup_conv",
     )
-    first = await ticket_service.create_support_ticket(dup_req)
-    second = await ticket_service.create_support_ticket(dup_req)
+    first = await ticket_service.create_support_ticket(dup_req, confirmed_draft=dup_draft)
+    dup_draft.lifecycle_state = TicketLifecycleState.CONFIRMED
+    second = await ticket_service.create_support_ticket(dup_req, confirmed_draft=dup_draft)
     assert first.success is True
     assert second.success is True
     assert first.ticket_id == second.ticket_id

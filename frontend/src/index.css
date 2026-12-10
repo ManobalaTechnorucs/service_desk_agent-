@@ -1,0 +1,57 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html[lang="en"] {
+    font-family: "Inter", system-ui, -apple-system, sans-serif;
+  }
+
+  html[lang="ar"] {
+    font-family: "Noto Sans Arabic", "Inter", system-ui, -apple-system, sans-serif;
+  }
+
+  body {
+    background-color: #f8f9fb;
+    color: #0f172a;
+    margin: 0;
+  }
+}
+
+/* Clean Markdown typography inside assistant cards */
+.markdown-body p {
+  margin-block: 0.35rem;
+  line-height: 1.6;
+}
+
+.markdown-body ol,
+.markdown-body ul {
+  margin-block: 0.45rem;
+  padding-inline-start: 1.35rem;
+}
+
+.markdown-body ol {
+  list-style-type: decimal;
+}
+
+.markdown-body ul {
+  list-style-type: disc;
+}
+
+.markdown-body li {
+  margin-block: 0.2rem;
+  line-height: 1.55;
+}
+
+.markdown-body code {
+  background-color: #f1f5f9;
+  padding: 0.1rem 0.35rem;
+  border-radius: 0.25rem;
+  font-size: 0.85em;
+  word-break: break-word;
+}
+
+.markdown-body a {
+  color: #6d28d9;
+  text-decoration: underline;
+}

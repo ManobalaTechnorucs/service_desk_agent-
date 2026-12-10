@@ -40,10 +40,20 @@ async def test_security_incident_creates_urgent_ticket(tmp_path: Path) -> None:
         conversation_id="c_sec",
         message="I clicked a phishing email and my account might be compromised",
     )
-    assert res.action_taken == "security_escalation"
-    assert res.ticket is not None
-    assert res.ticket.priority == "Urgent"
-    assert res.ticket.success is True
+    assert res.action_taken == "pending_security_ticket_confirmation"
+    assert res.ticket is None
+    assert res.ticket_draft is not None
+    assert res.ticket_draft.priority == "Urgent"
+
+    confirmed = await agent.handle_message(
+        user_id="u2",
+        conversation_id="c_sec",
+        message="Confirm & Send",
+    )
+    assert confirmed.action_taken == "create_ticket"
+    assert confirmed.ticket is not None
+    assert confirmed.ticket.priority == "Urgent"
+    assert confirmed.ticket.success is True
 
 
 @pytest.mark.asyncio
@@ -56,5 +66,9 @@ async def test_concurrent_users_handled_cleanly(tmp_path: Path) -> None:
     )
     assert results[0].action_taken == "provide_solution"
     assert results[1].action_taken == "greeting"
-    assert results[2].action_taken == "create_ticket"
-    assert results[2].ticket is not None and results[2].ticket.success is True
+    assert results[2].action_taken == "pending_ticket_confirmation"
+    assert results[2].ticket is None
+
+    confirmed = await agent.handle_message(user_id="u_tkt", conversation_id="c_tkt", message="yes")
+    assert confirmed.action_taken == "create_ticket"
+    assert confirmed.ticket is not None and confirmed.ticket.success is True

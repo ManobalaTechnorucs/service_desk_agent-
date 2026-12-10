@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import json
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from schemas.issue_schema import ConversationState
@@ -23,7 +23,29 @@ class ConversationStore:
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(str(self._db_path))
+        conn = sqlite3.connect(str(self._db_path), timeout=10.0)
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        return conn
+
+    def ping(self) -> bool:
+        """Verify database readiness."""
+        try:
+            with self._connect() as conn:
+                conn.execute("SELECT 1").fetchone()
+            return True
+        except Exception:
+            return False
+
+    def cleanup_expired(self, ttl_hours: int = 72) -> int:
+        """Delete stale conversation records older than ttl_hours."""
+        if ttl_hours <= 0:
+            return 0
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=ttl_hours)).isoformat()
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM conversations WHERE updated_at < ?", (cutoff,))
+            conn.commit()
+            return cur.rowcount or 0
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
@@ -52,7 +74,9 @@ class ConversationStore:
         return ConversationState.model_validate_json(row[0])
 
     def save(self, state: ConversationState) -> None:
-        """Persist conversation state."""
+        """Persist conversation state (bounding retained history to last 40 turns)."""
+        if len(state.history) > 40:
+            state.history = state.history[-40:]
         payload = state.model_dump_json()
         with self._connect() as conn:
             conn.execute(

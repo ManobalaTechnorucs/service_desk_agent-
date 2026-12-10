@@ -45,7 +45,7 @@ class SolutionValidator:
         issue: ExtractedIssue,
         search_result: KnowledgeSearchResult,
     ) -> SolutionValidationResult:
-        """Validate retrieval output and decide the deterministic next_action."""
+        """Answer-First validation: evaluate retrieved KB documents before any clarification."""
         if search_result.status == "error":
             return SolutionValidationResult(
                 solution_available=False,
@@ -56,17 +56,16 @@ class SolutionValidator:
                 next_action="report_system_error",
             )
 
-        if issue.is_ambiguous and issue.missing_information:
-            return SolutionValidationResult(
-                solution_available=False,
-                relevance_score=search_result.top_score,
-                reason="Essential issue details are missing before a reliable solution can be selected.",
-                document_ids=[],
-                missing_information=issue.missing_information,
-                next_action="ask_clarification",
-            )
-
         if search_result.status in {"empty_kb", "no_results"} or not search_result.chunks:
+            if issue.is_ambiguous and issue.missing_information:
+                return SolutionValidationResult(
+                    solution_available=False,
+                    relevance_score=0.0,
+                    reason="No matching KB documents and the issue lacks essential context.",
+                    document_ids=[],
+                    missing_information=issue.missing_information[:1],
+                    next_action="ask_clarification",
+                )
             return SolutionValidationResult(
                 solution_available=False,
                 relevance_score=0.0,
@@ -150,6 +149,18 @@ class SolutionValidator:
         top_text_lower = f"{top_chunk.metadata.title} {top_chunk.content}".lower()
         app_mismatch = bool(issue_app and issue_app not in top_text_lower and score < 0.65)
 
+        # When the query is genuinely contentless/ambiguous (e.g. "it is not working"),
+        # do not treat a weak keyword overlap (< 0.65) as a confident solution.
+        if issue.is_ambiguous and issue.missing_information and score < 0.65:
+            return SolutionValidationResult(
+                solution_available=False,
+                relevance_score=round(score, 4),
+                reason="Issue lacks essential context to match a reliable solution.",
+                document_ids=[],
+                missing_information=issue.missing_information[:1],
+                next_action="ask_clarification",
+            )
+
         if score >= self.min_relevance_threshold and actionable and not app_mismatch:
             doc_ids = list(
                 dict.fromkeys(
@@ -165,6 +176,16 @@ class SolutionValidator:
                 document_ids=doc_ids[:3],
                 missing_information=[],
                 next_action="provide_solution",
+            )
+
+        if issue.is_ambiguous and issue.missing_information:
+            return SolutionValidationResult(
+                solution_available=False,
+                relevance_score=round(score, 4),
+                reason="Retrieved documents are not sufficiently relevant and the issue lacks essential context.",
+                document_ids=[],
+                missing_information=issue.missing_information[:1],
+                next_action="ask_clarification",
             )
 
         return SolutionValidationResult(

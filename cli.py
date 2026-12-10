@@ -58,6 +58,12 @@ async def run_terminal_chat() -> None:
                 border_style="blue",
             )
         )
+        if result.actions:
+            btn_line = "  ".join(
+                f"[bold cyan][{idx}] {btn['label']}[/bold cyan]"
+                for idx, btn in enumerate(result.actions, start=1)
+            )
+            console.print(f"Actions: {btn_line} [dim](type 1/2/3 or reply naturally)[/dim]")
 
 
 def main() -> None:

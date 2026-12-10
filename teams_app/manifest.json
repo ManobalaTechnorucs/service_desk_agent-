@@ -1,0 +1,42 @@
+{
+  "$schema": "https://developer.microsoft.com/en-us/json-schemas/teams/v1.16/MicrosoftTeams.schema.json",
+  "manifestVersion": "1.16",
+  "version": "1.0.0",
+  "id": "12a25177-f225-4d4b-b0e3-f4a5a1590f2c",
+  "developer": {
+    "name": "Technorucs Private Limited",
+    "websiteUrl": "https://ai-service-desk-agent-egccc8fjevbvfsd0.centralindia-01.azurewebsites.net",
+    "privacyUrl": "https://ai-service-desk-agent-egccc8fjevbvfsd0.centralindia-01.azurewebsites.net/privacy",
+    "termsOfUseUrl": "https://ai-service-desk-agent-egccc8fjevbvfsd0.centralindia-01.azurewebsites.net/terms"
+  },
+  "icons": {
+    "color": "color.png",
+    "outline": "outline.png"
+  },
+  "name": {
+    "short": "AI Service Desk",
+    "full": "AI Service Desk Agent (EN / AR)"
+  },
+  "description": {
+    "short": "Bilingual AI IT Service Desk & ManageEngine ticket assistant.",
+    "full": "AI-powered IT support assistant that helps employees troubleshoot technical issues in English and Arabic, retrieve verified knowledge base solutions, and submit ManageEngine ServiceDesk Plus tickets after explicit confirmation."
+  },
+  "accentColor": "#6D28D9",
+  "staticTabs": [
+    {
+      "entityId": "serviceDeskHome",
+      "name": "IT Service Desk",
+      "contentUrl": "https://ai-service-desk-agent-egccc8fjevbvfsd0.centralindia-01.azurewebsites.net",
+      "websiteUrl": "https://ai-service-desk-agent-egccc8fjevbvfsd0.centralindia-01.azurewebsites.net",
+      "scopes": ["personal"]
+    }
+  ],
+  "permissions": ["identity", "messageTeamMembers"],
+  "validDomains": [
+    "ai-service-desk-agent-egccc8fjevbvfsd0.centralindia-01.azurewebsites.net"
+  ],
+  "webApplicationInfo": {
+    "id": "12a25177-f225-4d4b-b0e3-f4a5a1590f2c",
+    "resource": "api://ai-service-desk-agent-egccc8fjevbvfsd0.centralindia-01.azurewebsites.net/12a25177-f225-4d4b-b0e3-f4a5a1590f2c"
+  }
+}

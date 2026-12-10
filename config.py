@@ -52,9 +52,14 @@ class Settings(BaseSettings):
     # Persistence
     database_url: str = f"sqlite:///{(PROJECT_ROOT / 'data' / 'conversations.db').as_posix()}"
 
-    # Microsoft Teams (Phase 5)
+    # Microsoft Teams / Entra ID (Phase 5)
     teams_app_id: str = ""
     teams_app_password: str = ""
+    teams_app_tenant_id: str = ""
+    entra_client_id: str = ""
+    entra_tenant_id: str = ""
+    entra_application_id_uri: str = ""
+    entra_scope: str = "access_as_user"
 
     # Stack Exchange (Super User) Document Retrieval
     stackexchange_enabled: bool = True
@@ -72,8 +77,16 @@ class Settings(BaseSettings):
 
     # Security & API Protection
     api_auth_key: str = ""
+    allowed_tenant_id: str = ""
+    allowed_email_domains: str = ""
     rate_limit_requests_per_minute: int = 30
     cors_allowed_origins: str = ""
+
+    # Performance, Resilience & Retention
+    http_timeout_seconds: float = 15.0
+    conversation_ttl_hours: int = 72
+    superuser_cache_ttl_seconds: int = 300
+    superuser_cache_max_entries: int = 128
 
     log_level: str = "INFO"
 

@@ -8,6 +8,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from schemas.ticket_schema import TicketDraft
+
 
 class LanguageCode(str, Enum):
     ENGLISH = "en"
@@ -17,6 +19,12 @@ class LanguageCode(str, Enum):
 
 class MessageIntent(str, Enum):
     IT_ISSUE = "it_issue"
+    TICKET_STATUS_INQUIRY = "ticket_status_inquiry"
+    TICKET_CREATE_REQUEST = "ticket_create_request"
+    TICKET_CONFIRM = "ticket_confirm"
+    TICKET_EDIT = "ticket_edit"
+    TICKET_CANCEL = "ticket_cancel"
+    TICKET_AMBIGUOUS = "ticket_ambiguous"
     FOLLOW_UP_RESOLVED = "follow_up_resolved"
     FOLLOW_UP_FAILED = "follow_up_failed"
     CLARIFICATION_ANSWER = "clarification_answer"
@@ -46,6 +54,11 @@ class ExtractedIssue(BaseModel):
     clarification_question: str | None = None
     is_new_topic: bool = False
     multiple_issues_detected: list[str] = Field(default_factory=list)
+    ticket_id: str | None = None
+    ticket_edit_subject: str | None = None
+    ticket_edit_description: str | None = None
+    ticket_edit_priority: Literal["Low", "Medium", "High", "Urgent"] | None = None
+    ticket_edit_category: str | None = None
 
 
 class ConversationTurn(BaseModel):
@@ -76,5 +89,6 @@ class ConversationState(BaseModel):
     pending_missing_fields: list[str] = Field(default_factory=list)
     created_ticket_ids: list[str] = Field(default_factory=list)
     last_ticket_issue_hash: str | None = None
+    pending_ticket_draft: TicketDraft | None = None
     history: list[ConversationTurn] = Field(default_factory=list)
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

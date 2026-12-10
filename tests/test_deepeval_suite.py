@@ -38,6 +38,8 @@ async def test_all_70_questions_execute_without_errors_or_fabricated_tickets(tmp
             "provide_solution",
             "ask_clarification",
             "create_ticket",
+            "pending_ticket_confirmation",
+            "pending_security_ticket_confirmation",
         }
         if res.ticket is not None:
             assert res.ticket.is_simulated is True

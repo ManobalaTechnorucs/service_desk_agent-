@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import time
+
 import structlog
 from openai import AsyncAzureOpenAI, AsyncOpenAI
 
 from config import Settings
+from observability.metrics import metrics_collector
 
 logger = structlog.get_logger(__name__)
 
@@ -34,6 +37,11 @@ class LLMClient:
     def is_configured(self) -> bool:
         return self._client is not None
 
+    async def aclose(self) -> None:
+        """Close the underlying async HTTP connection pool."""
+        if self._client is not None:
+            await self._client.close()
+
     async def chat_text(
         self,
         *,
@@ -45,6 +53,7 @@ class LLMClient:
         if self._client is None:
             raise RuntimeError("Azure OpenAI chat client is not configured.")
 
+        t0 = time.perf_counter()
         response = await self._client.chat.completions.create(
             model=self.settings.azure_openai_chat_deployment,
             messages=[
@@ -53,6 +62,14 @@ class LLMClient:
             ],
             temperature=temperature,
         )
+        latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            metrics_collector.record_llm_usage(
+                int(getattr(usage, "prompt_tokens", 0) or 0),
+                int(getattr(usage, "completion_tokens", 0) or 0),
+            )
+        logger.debug("llm_chat_text_completed", latency_ms=latency_ms)
         return (response.choices[0].message.content or "").strip()
 
     async def chat_json(
@@ -66,6 +83,7 @@ class LLMClient:
         if self._client is None:
             raise RuntimeError("Azure OpenAI chat client is not configured.")
 
+        t0 = time.perf_counter()
         response = await self._client.chat.completions.create(
             model=self.settings.azure_openai_chat_deployment,
             messages=[
@@ -75,4 +93,12 @@ class LLMClient:
             temperature=temperature,
             response_format={"type": "json_object"},
         )
+        latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            metrics_collector.record_llm_usage(
+                int(getattr(usage, "prompt_tokens", 0) or 0),
+                int(getattr(usage, "completion_tokens", 0) or 0),
+            )
+        logger.debug("llm_chat_json_completed", latency_ms=latency_ms)
         return (response.choices[0].message.content or "{}").strip()

@@ -1,0 +1,64 @@
+{
+  "app": {
+    "name": "مساعد الدعم الفني",
+    "subtitle": "مساعد الدعم التقني الذكي",
+    "newChat": "محادثة جديدة",
+    "switchLanguage": "English",
+    "status": {
+      "connected": "متصل",
+      "checking": "جاري التحقق...",
+      "disconnected": "غير متصل"
+    }
+  },
+  "welcome": {
+    "heading": "مرحباً! كيف يمكنني مساعدتك اليوم؟",
+    "description": "اسأل عن مشاكل الكمبيوتر والشبكة والبريد الإلكتروني والدعم الفني.",
+    "suggestions": [
+      "جهاز الكمبيوتر بطيء جداً",
+      "لا أستطيع الاتصال بالشبكة",
+      "أحتاج إلى فتح تذكرة دعم فني"
+    ]
+  },
+  "input": {
+    "placeholder": "صف مشكلتك التقنية...",
+    "hint": "اضغط Enter للإرسال، و Shift+Enter لسطر جديد",
+    "sendLabel": "إرسال الرسالة",
+    "charCount": "{{count}} / {{max}}"
+  },
+  "chat": {
+    "typing": "جاري المعالجة...",
+    "sources": "المصادر",
+    "issueResolved": "تم حل المشكلة",
+    "stillNotWorking": "المشكلة لا تزال قائمة",
+    "errorGeneric": "تعذّر الاتصال بخادم الدعم الفني. يرجى التأكد من تشغيل الخادم والمحاولة مرة أخرى.",
+    "errorTimeout": "انتهت مهلة الطلب. يرجى المحاولة مرة أخرى."
+  },
+  "ticketPreview": {
+    "title": "معاينة تذكرة الدعم الفني",
+    "version": "الإصدار {{version}}",
+    "subject": "الموضوع",
+    "description": "الوصف",
+    "requester": "مقدم الطلب",
+    "category": "الفئة",
+    "priority": "الأولوية المقترحة",
+    "attemptedSteps": "الخطوات المجربة",
+    "none": "لا توجد",
+    "question": "هل ترغب في إرسال هذه التذكرة إلى فريق الدعم الفني؟",
+    "confirmSend": "تأكيد وإرسال",
+    "edit": "تعديل",
+    "cancel": "إلغاء",
+    "editTitle": "تعديل مسودة التذكرة",
+    "saveChanges": "تحديث المعاينة",
+    "cancelEdit": "رجوع"
+  },
+  "ticketResult": {
+    "title": "تم إنشاء تذكرة الدعم الفني",
+    "simulatedBadge": "تذكرة محاكاة",
+    "liveBadge": "تذكرة ManageEngine",
+    "ticketId": "رقم التذكرة",
+    "subject": "الموضوع",
+    "status": "الحالة",
+    "priority": "الأولوية",
+    "openInPortal": "عرض التذكرة في ManageEngine"
+  }
+}

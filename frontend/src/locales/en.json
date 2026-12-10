@@ -1,0 +1,64 @@
+{
+  "app": {
+    "name": "IT Service Desk",
+    "subtitle": "AI Technical Support",
+    "newChat": "New Chat",
+    "switchLanguage": "العربية",
+    "status": {
+      "connected": "Connected",
+      "checking": "Checking...",
+      "disconnected": "Disconnected"
+    }
+  },
+  "welcome": {
+    "heading": "Hello! How can I help you today?",
+    "description": "Ask about laptop issues, network problems, email or IT support.",
+    "suggestions": [
+      "My laptop is running slowly.",
+      "I cannot connect to Wi-Fi.",
+      "I need to raise a support ticket."
+    ]
+  },
+  "input": {
+    "placeholder": "Describe your IT issue...",
+    "hint": "Press Enter to send, Shift+Enter for new line",
+    "sendLabel": "Send message",
+    "charCount": "{{count}} / {{max}}"
+  },
+  "chat": {
+    "typing": "Thinking...",
+    "sources": "Sources",
+    "issueResolved": "Issue Resolved",
+    "stillNotWorking": "Still Not Working",
+    "errorGeneric": "Unable to reach the IT Service Desk backend. Please check that the server is running and try again.",
+    "errorTimeout": "The request timed out. Please try again."
+  },
+  "ticketPreview": {
+    "title": "Support Ticket Preview",
+    "version": "v{{version}}",
+    "subject": "Subject",
+    "description": "Description",
+    "requester": "Requester",
+    "category": "Category",
+    "priority": "Suggested Priority",
+    "attemptedSteps": "Attempted Steps",
+    "none": "None",
+    "question": "Would you like me to submit this ticket to the IT support team?",
+    "confirmSend": "Confirm & Send",
+    "edit": "Edit",
+    "cancel": "Cancel",
+    "editTitle": "Edit Ticket Draft",
+    "saveChanges": "Update Preview",
+    "cancelEdit": "Back"
+  },
+  "ticketResult": {
+    "title": "Support Ticket Created",
+    "simulatedBadge": "Simulated Ticket",
+    "liveBadge": "ManageEngine Ticket",
+    "ticketId": "Ticket ID",
+    "subject": "Subject",
+    "status": "Status",
+    "priority": "Priority",
+    "openInPortal": "View Ticket in ManageEngine"
+  }
+}

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
+import time
 from dataclasses import dataclass
 
 import structlog
@@ -14,7 +16,7 @@ from prompts.solution_generation import SOLUTION_GENERATION_SYSTEM_PROMPT
 from rag.solution_validator import SolutionValidator
 from schemas.issue_schema import ConversationState, ExtractedIssue, MessageIntent
 from schemas.retrieval_schema import RetrievedChunk
-from schemas.ticket_schema import TicketResponse
+from schemas.ticket_schema import TicketDraft, TicketLifecycleState, TicketResponse
 from security.sanitizer import contains_sensitive_secret, redact_sensitive_data, sanitize_untrusted_document
 from services.conversation_service import ConversationService
 from tools.knowledge_search import KnowledgeSearchTool
@@ -34,6 +36,9 @@ class AgentTurnResult:
     action_taken: str
     ticket: TicketResponse | None = None
     document_ids: list[str] | None = None
+    sources: list[dict[str, str]] | None = None
+    actions: list[dict[str, str]] | None = None
+    ticket_draft: TicketDraft | None = None
 
 
 class ServiceDeskAgent:
@@ -63,6 +68,7 @@ class ServiceDeskAgent:
         conversation_id: str,
         message: str,
         user_access_groups: list[str] | None = None,
+        preferred_language: str | None = None,
     ) -> AgentTurnResult:
         """Process one user message end-to-end with strict state isolation."""
         state = self.conversation_service.get_or_create(
@@ -70,10 +76,14 @@ class ServiceDeskAgent:
             conversation_id=conversation_id,
             user_access_groups=user_access_groups,
         )
+        if preferred_language in {"en", "ar"} and not state.history:
+            state.preferred_language = preferred_language  # type: ignore[assignment]
         safe_message = redact_sensitive_data(message)
         self.conversation_service.append_turn(state, "user", safe_message)
-
+           
         issue = await self.issue_understanding.analyze(safe_message, state)
+        if preferred_language in {"en", "ar"} and issue.detected_language.value == "mixed":
+            issue.preferred_response_language = preferred_language  # type: ignore[assignment]
         state.preferred_language = issue.preferred_response_language
 
         if contains_sensitive_secret(message):
@@ -123,65 +133,220 @@ class ServiceDeskAgent:
             self.conversation_service.append_turn(state, "assistant", reply)
             return AgentTurnResult(reply=reply, preferred_language=lang, action_taken="non_it_redirect")
 
-        # 4. Security incident escalation
-        if issue.intent == MessageIntent.SECURITY_INCIDENT:
-            ticket = await self.ticket_tool.create_support_ticket(
-                state=state,
-                issue=issue,
-                original_user_message=message,
-                reason="Potential security incident reported by user; immediate Security Operations escalation required.",
-                priority="Urgent",
-            )
-            state.awaiting_resolution_confirmation = False
-            if ticket.success and ticket.ticket_id:
-                state.created_ticket_ids.append(ticket.ticket_id)
-            self.conversation_service.save(state)
-            reply = self._format_security_escalation_reply(lang, ticket)
+        # 3.5 Ticket status inquiry (specific ID, matching issue, or latest ticket)
+        if issue.intent == MessageIntent.TICKET_STATUS_INQUIRY:
+            asks_latest = any(w in message.lower() for w in ("latest", "last", "آخر", "اخر"))
+            target_id = issue.ticket_id
+            if target_id:
+                ticket_status = await self.ticket_tool.get_ticket_status(target_id)
+            elif asks_latest:
+                if state.created_ticket_ids:
+                    ticket_status = await self.ticket_tool.get_ticket_status(state.created_ticket_ids[-1])
+                else:
+                    ticket_status = await self.ticket_tool.get_latest_ticket(state.user_id)
+            else:
+                ticket_status = await self.ticket_tool.find_ticket_by_issue(
+                    issue.normalized_issue or message,
+                    state.user_id,
+                )
+                if not ticket_status.success and state.created_ticket_ids:
+                    ticket_status = await self.ticket_tool.get_ticket_status(state.created_ticket_ids[-1])
+
+            if not target_id and not ticket_status.success and ticket_status.status == "Not Found":
+                ask_id = (
+                    "لم أجد تذكرة مطابقة لهذا الموضوع. يرجى تزويدي برقم التذكرة حتى أتمكن من التحقق من حالتها."
+                    if lang == "ar"
+                    else "I could not find a ticket matching that issue. Please share your ticket ID number so I can check its status."
+                )
+                self.conversation_service.append_turn(state, "assistant", ask_id)
+                return AgentTurnResult(reply=ask_id, preferred_language=lang, action_taken="ask_ticket_id")
+
+            reply = self._format_ticket_status_reply(lang, ticket_status)
             self.conversation_service.append_turn(state, "assistant", reply)
             return AgentTurnResult(
                 reply=reply,
                 preferred_language=lang,
-                action_taken="security_escalation",
+                action_taken="ticket_status_checked",
+                ticket=ticket_status,
+            )
+
+        # 3.6 Pending ticket confirmation lifecycle (Confirm / Edit / Cancel / Ambiguous)
+        if issue.intent == MessageIntent.TICKET_CONFIRM:
+            if (
+                state.pending_ticket_draft is None
+                or state.pending_ticket_draft.lifecycle_state != TicketLifecycleState.PENDING_CONFIRMATION
+            ):
+                no_pending = (
+                    "لا توجد تذكرة معلّقة للتأكيد حالياً."
+                    if lang == "ar"
+                    else "There is no pending ticket draft waiting for confirmation."
+                )
+                self.conversation_service.append_turn(state, "assistant", no_pending)
+                return AgentTurnResult(reply=no_pending, preferred_language=lang, action_taken="no_pending_ticket")
+
+            ticket = await self.ticket_tool.submit_confirmed_ticket(state)
+            if ticket.success and ticket.ticket_id:
+                state.created_ticket_ids.append(ticket.ticket_id)
+                state.pending_ticket_draft = None
+                state.awaiting_resolution_confirmation = False
+            elif ticket.status == "Expired":
+                state.pending_ticket_draft = None
+            self.conversation_service.save(state)
+            reply = self._format_ticket_reply(lang, ticket, after_failed_steps=bool(state.suggested_steps))
+            self.conversation_service.append_turn(state, "assistant", reply)
+            return AgentTurnResult(
+                reply=reply,
+                preferred_language=lang,
+                action_taken="create_ticket" if ticket.success else "ticket_submission_failed",
                 ticket=ticket,
             )
 
-        # 5. Follow-up: previous solution resolved the issue
-        if issue.intent == MessageIntent.FOLLOW_UP_RESOLVED:
-            state.solution_worked = True
+        if issue.intent == MessageIntent.TICKET_CANCEL:
+            if state.pending_ticket_draft is not None:
+                state.pending_ticket_draft.lifecycle_state = TicketLifecycleState.CANCELLED
+                state.pending_ticket_draft = None
             state.awaiting_resolution_confirmation = False
             self.conversation_service.save(state)
             reply = (
-                "يسعدني أن المشكلة قد حُلّت! لا تتردد في التواصل معي إذا احتجت إلى أي مساعدة تقنية أخرى."
+                "تم إلغاء مسودة التذكرة ولم يتم إرسال أي طلب إلى فريق الدعم. أخبرني إذا احتجت إلى أي مساعدة أخرى."
                 if lang == "ar"
-                else "I'm glad the issue is resolved! Feel free to reach out if you need help with anything else."
+                else "The pending ticket draft has been cancelled and was not submitted to ManageEngine. Let me know if you need anything else."
             )
             self.conversation_service.append_turn(state, "assistant", reply)
-            return AgentTurnResult(reply=reply, preferred_language=lang, action_taken="resolved")
+            return AgentTurnResult(reply=reply, preferred_language=lang, action_taken="ticket_cancelled")
 
-        # 6. Follow-up: previous solution failed -> escalate to support ticket
-        if issue.intent == MessageIntent.FOLLOW_UP_FAILED:
-            state.solution_worked = False
-            state.awaiting_resolution_confirmation = False
-            ticket = await self.ticket_tool.create_support_ticket(
-                state=state,
-                issue=issue,
-                original_user_message=message,
-                reason="Suggested knowledge base troubleshooting steps did not resolve the user's issue.",
-                priority="Medium",
+        if issue.intent == MessageIntent.TICKET_EDIT:
+            if (
+                state.pending_ticket_draft is None
+                or state.pending_ticket_draft.lifecycle_state != TicketLifecycleState.PENDING_CONFIRMATION
+            ):
+                no_pending = (
+                    "لا توجد مسودة تذكرة معلّقة لتعديلها."
+                    if lang == "ar"
+                    else "There is no pending ticket draft to edit."
+                )
+                self.conversation_service.append_turn(state, "assistant", no_pending)
+                return AgentTurnResult(reply=no_pending, preferred_language=lang, action_taken="no_pending_ticket")
+
+            has_changes = any([
+                issue.ticket_edit_subject,
+                issue.ticket_edit_description,
+                issue.ticket_edit_priority,
+                issue.ticket_edit_category,
+            ])
+            if not has_changes:
+                ask_edit = (
+                    "ما الذي تود تعديله في التذكرة (الموضوع، الوصف، الفئة، أو الأولوية)؟"
+                    if lang == "ar"
+                    else "What would you like to change in the ticket draft (subject, description, category, or priority)?"
+                )
+                self.conversation_service.append_turn(state, "assistant", ask_edit)
+                return AgentTurnResult(
+                    reply=ask_edit,
+                    preferred_language=lang,
+                    action_taken="ask_ticket_edit_details",
+                    actions=self._confirmation_buttons(lang),
+                    ticket_draft=state.pending_ticket_draft,
+                )
+
+            revised = self.ticket_tool.revise_ticket_draft(
+                state.pending_ticket_draft,
+                subject=issue.ticket_edit_subject,
+                description=issue.ticket_edit_description,
+                priority=issue.ticket_edit_priority,
+                category=issue.ticket_edit_category,
             )
-            if ticket.success and ticket.ticket_id:
-                state.created_ticket_ids.append(ticket.ticket_id)
+            state.pending_ticket_draft = revised
             self.conversation_service.save(state)
-            reply = self._format_ticket_reply(lang, ticket, after_failed_steps=True)
+            reply = self._format_ticket_preview_reply(lang, revised, is_revision=True)
             self.conversation_service.append_turn(state, "assistant", reply)
             return AgentTurnResult(
                 reply=reply,
                 preferred_language=lang,
-                action_taken="ticket_created_after_failure",
-                ticket=ticket,
+                action_taken="pending_ticket_confirmation",
+                actions=self._confirmation_buttons(lang),
+                ticket_draft=revised,
             )
 
-        # 7. Active IT Issue or Clarification Answer
+        if issue.intent == MessageIntent.TICKET_AMBIGUOUS and state.pending_ticket_draft is not None:
+            clarify_confirm = (
+                "لم أفهم قرارك بشكل واضح. هل ترغب في **تأكيد وإرسال** التذكرة أم **تعديلها** أم **إلغائها**؟"
+                if lang == "ar"
+                else "I want to make sure before submitting. Would you like to **Confirm & Send** this ticket, **Edit** it, or **Cancel** it?"
+            )
+            self.conversation_service.append_turn(state, "assistant", clarify_confirm)
+            return AgentTurnResult(
+                reply=clarify_confirm,
+                preferred_language=lang,
+                action_taken="ask_confirmation_clarification",
+                actions=self._confirmation_buttons(lang),
+                ticket_draft=state.pending_ticket_draft,
+            )
+
+        # 4. Security incident escalation (still requires user confirmation before ManageEngine submission)
+        if issue.intent == MessageIntent.SECURITY_INCIDENT:
+            return self._prepare_confirmation_turn(
+                state=state,
+                issue=issue,
+                lang=lang,
+                original_message=message,
+                reason="Potential security incident reported by user; Security Operations escalation recommended.",
+                priority="Urgent",
+                action_taken="pending_security_ticket_confirmation",
+            )
+
+        # 5. Follow-up: previous solution resolved the issue (also cancels any pending ticket draft)
+        if issue.intent == MessageIntent.FOLLOW_UP_RESOLVED:
+            state.solution_worked = True
+            state.awaiting_resolution_confirmation = False
+            cancelled_pending = False
+            if state.pending_ticket_draft is not None:
+                state.pending_ticket_draft.lifecycle_state = TicketLifecycleState.CANCELLED
+                state.pending_ticket_draft = None
+                cancelled_pending = True
+            self.conversation_service.save(state)
+            if cancelled_pending:
+                reply = (
+                    "يسعدني أن المشكلة قد حُلّت! تم إلغاء التذكرة المعلّقة ولن يتم إرسالها."
+                    if lang == "ar"
+                    else "I'm glad the issue is resolved! I have cancelled the pending ticket draft."
+                )
+            else:
+                reply = (
+                    "يسعدني أن المشكلة قد حُلّت! لا تتردد في التواصل معي إذا احتجت إلى أي مساعدة تقنية أخرى."
+                    if lang == "ar"
+                    else "I'm glad the issue is resolved! Feel free to reach out if you need help with anything else."
+                )
+            self.conversation_service.append_turn(state, "assistant", reply)
+            return AgentTurnResult(reply=reply, preferred_language=lang, action_taken="resolved")
+
+        # 6. Follow-up: previous solution failed -> prepare ticket draft & ask confirmation
+        if issue.intent == MessageIntent.FOLLOW_UP_FAILED:
+            state.solution_worked = False
+            state.awaiting_resolution_confirmation = False
+            return self._prepare_confirmation_turn(
+                state=state,
+                issue=issue,
+                lang=lang,
+                original_message=message,
+                reason="Suggested knowledge base troubleshooting steps did not resolve the user's issue.",
+                priority="Medium",
+                action_taken="pending_ticket_confirmation",
+            )
+
+        # 6.5 Direct user request to create a support ticket -> prepare ticket draft & ask confirmation
+        if issue.intent == MessageIntent.TICKET_CREATE_REQUEST:
+            return self._prepare_confirmation_turn(
+                state=state,
+                issue=issue,
+                lang=lang,
+                original_message=message,
+                reason="User explicitly requested support ticket creation.",
+                priority="Medium",
+                action_taken="pending_ticket_confirmation",
+            )
+
+        # 7. Active IT Issue or Clarification Answer (Answer-First: always search KB before clarifying)
         state.current_issue = issue.normalized_issue or message.strip()
         state.normalized_issue = issue.normalized_issue
         if issue.device:
@@ -191,24 +356,22 @@ class ServiceDeskAgent:
         if issue.error_codes:
             state.error_messages = list(dict.fromkeys(state.error_messages + issue.error_codes))
 
-        if issue.is_ambiguous and issue.clarification_question:
-            state.pending_clarification = issue.clarification_question
-            state.pending_missing_fields = issue.missing_information
-            self.conversation_service.save(state)
-            self.conversation_service.append_turn(state, "assistant", issue.clarification_question)
-            return AgentTurnResult(
-                reply=issue.clarification_question,
-                preferred_language=lang,
-                action_taken="ask_clarification",
-            )
-
         state.pending_clarification = None
         state.pending_missing_fields = []
 
-        # Deterministic RAG search + validation
-        search_result = self.knowledge_tool.search_knowledge_base(
+        # Deterministic RAG search + validation (offload sync ChromaDB/embeddings/HTTP to threadpool)
+        t_ret = time.perf_counter()
+        search_result = await asyncio.to_thread(
+            self.knowledge_tool.search_knowledge_base,
             issue,
             user_access_groups=state.user_access_groups,
+        )
+        retrieval_ms = round((time.perf_counter() - t_ret) * 1000, 2)
+        logger.info(
+            "knowledge_retrieval_completed",
+            status=search_result.status,
+            chunks=len(search_result.chunks),
+            retrieval_ms=retrieval_ms,
         )
         validation = await self.solution_validator.validate(issue, search_result)
 
@@ -224,12 +387,12 @@ class ServiceDeskAgent:
 
         if validation.next_action == "ask_clarification":
             clarify = issue.clarification_question or (
-                "هل يمكنك تزويدي بمزيد من التفاصيل حول الجهاز أو التطبيق المتأثر؟"
+                "ما هو الجهاز أو التطبيق الذي تواجه المشكلة فيه؟"
                 if lang == "ar"
-                else "Could you provide a bit more detail about the affected device or application?"
+                else "Which device or application is experiencing this issue?"
             )
             state.pending_clarification = clarify
-            state.pending_missing_fields = validation.missing_information
+            state.pending_missing_fields = validation.missing_information[:1]
             self.conversation_service.save(state)
             self.conversation_service.append_turn(state, "assistant", clarify)
             return AgentTurnResult(reply=clarify, preferred_language=lang, action_taken="ask_clarification")
@@ -246,32 +409,124 @@ class ServiceDeskAgent:
             state.awaiting_resolution_confirmation = True
             self.conversation_service.save(state)
             self.conversation_service.append_turn(state, "assistant", reply)
+            sources = [
+                {
+                    "document_id": c.metadata.document_id,
+                    "title": c.metadata.title,
+                    "url": c.metadata.source_url,
+                }
+                for c in valid_chunks
+            ]
             return AgentTurnResult(
                 reply=reply,
                 preferred_language=lang,
                 action_taken="provide_solution",
                 document_ids=validation.document_ids,
+                sources=sources,
             )
 
-        # Default: validation.next_action == "create_ticket"
-        ticket = await self.ticket_tool.create_support_ticket(
+        # Default: validation.next_action == "create_ticket" -> prepare draft and require user confirmation
+        state.awaiting_resolution_confirmation = False
+        return self._prepare_confirmation_turn(
             state=state,
             issue=issue,
-            original_user_message=message,
+            lang=lang,
+            original_message=message,
             reason=validation.reason or "No verified troubleshooting solution found in knowledge base.",
             priority="Medium",
+            action_taken="pending_ticket_confirmation",
         )
-        state.awaiting_resolution_confirmation = False
-        if ticket.success and ticket.ticket_id:
-            state.created_ticket_ids.append(ticket.ticket_id)
+
+    @staticmethod
+    def _confirmation_buttons(lang: str) -> list[dict[str, str]]:
+        if lang == "ar":
+            return [
+                {"id": "confirm", "label": "تأكيد وإرسال"},
+                {"id": "edit", "label": "تعديل"},
+                {"id": "cancel", "label": "إلغاء"},
+            ]
+        return [
+            {"id": "confirm", "label": "Confirm & Send"},
+            {"id": "edit", "label": "Edit"},
+            {"id": "cancel", "label": "Cancel"},
+        ]
+
+    def _prepare_confirmation_turn(
+        self,
+        *,
+        state: ConversationState,
+        issue: ExtractedIssue,
+        lang: str,
+        original_message: str,
+        reason: str,
+        priority: str,
+        action_taken: str,
+    ) -> AgentTurnResult:
+        draft = self.ticket_tool.prepare_ticket_draft(
+            state=state,
+            issue=issue,
+            original_user_message=original_message,
+            reason=reason,
+            priority=priority,
+        )
+        state.pending_ticket_draft = draft
         self.conversation_service.save(state)
-        reply = self._format_ticket_reply(lang, ticket, after_failed_steps=False)
+        reply = self._format_ticket_preview_reply(lang, draft, is_revision=False)
         self.conversation_service.append_turn(state, "assistant", reply)
         return AgentTurnResult(
             reply=reply,
             preferred_language=lang,
-            action_taken="create_ticket",
-            ticket=ticket,
+            action_taken=action_taken,
+            actions=self._confirmation_buttons(lang),
+            ticket_draft=draft,
+        )
+
+    def _format_ticket_preview_reply(
+        self,
+        lang: str,
+        draft: TicketDraft,
+        *,
+        is_revision: bool = False,
+    ) -> str:
+        steps_str = (
+            ", ".join(draft.attempted_troubleshooting_steps)
+            if draft.attempted_troubleshooting_steps
+            else ("لا توجد" if lang == "ar" else "None")
+        )
+        if lang == "ar":
+            rlm = "\u200F"
+            header = (
+                f"{rlm}**تم تحديث مسودة التذكرة (الإصدار {draft.version}):**"
+                if is_revision
+                else f"{rlm}**معاينة مسودة تذكرة الدعم الفني (الإصدار {draft.version}):**"
+            )
+            return (
+                f"{header}\n\n"
+                f"{rlm}- **الموضوع:** {draft.subject}\n"
+                f"{rlm}- **الوصف:** {draft.description}\n"
+                f"{rlm}- **مقدم الطلب:** {draft.requester}\n"
+                f"{rlm}- **الفئة:** {draft.category}\n"
+                f"{rlm}- **الأولوية المقترحة:** {draft.priority}\n"
+                f"{rlm}- **خطوات الحل المجربة:** {steps_str}\n\n"
+                f"{rlm}هل ترغب في أن أقوم بإرسال هذه التذكرة إلى فريق دعم تكنولوجيا المعلومات؟\n"
+                f"{rlm}[تأكيد وإرسال] | [تعديل] | [إلغاء]"
+            )
+
+        header = (
+            f"**Revised Support Ticket Preview (v{draft.version}):**"
+            if is_revision
+            else f"**Support Ticket Preview (v{draft.version}):**"
+        )
+        return (
+            f"{header}\n\n"
+            f"- **Subject:** {draft.subject}\n"
+            f"- **Description:** {draft.description}\n"
+            f"- **Requester:** {draft.requester}\n"
+            f"- **Category:** {draft.category}\n"
+            f"- **Suggested Priority:** {draft.priority}\n"
+            f"- **Attempted Troubleshooting Steps:** {steps_str}\n\n"
+            f"Would you like me to submit this ticket to the IT support team?\n"
+            f"[Confirm & Send] | [Edit] | [Cancel]"
         )
 
     async def _generate_solution_reply(
@@ -402,4 +657,57 @@ class ServiceDeskAgent:
             f"- **Ticket ID:** `{ticket.ticket_id}`\n"
             f"- **Status:** {ticket.status}\n"
             f"- **Priority:** {ticket.priority}"
+        )
+
+    def _format_ticket_status_reply(self, lang: str, ticket: TicketResponse) -> str:
+        if not ticket.success:
+            if lang == "ar":
+                return (
+                    f"تعذّر العثور على التذكرة رقم `{ticket.ticket_id}` أو التحقق من حالتها.\n"
+                    f"**التفاصيل:** {ticket.error_detail or ticket.message}"
+                )
+            return (
+                f"I could not retrieve the status for ticket `{ticket.ticket_id}`.\n"
+                f"**Details:** {ticket.error_detail or ticket.message}"
+            )
+
+        sim_note_ar = " (تذكرة محاكاة)" if ticket.is_simulated else ""
+        sim_note_en = " (Simulated)" if ticket.is_simulated else ""
+
+        if len(ticket.related_tickets) > 1:
+            if lang == "ar":
+                lines = [f"وجدت **{len(ticket.related_tickets)}** تذاكر مطابقة لهذا الموضوع:\n"]
+                for idx, item in enumerate(ticket.related_tickets, start=1):
+                    t_tech = item.technician or "غير معيّن"
+                    lines.append(
+                        f"{idx}. **`{item.ticket_id}`**{sim_note_ar} — {item.subject} | "
+                        f"**الحالة:** {item.status} | **الأولوية:** {item.priority} | **الفني:** {t_tech}"
+                    )
+                return "\n".join(lines)
+
+            lines = [f"I found **{len(ticket.related_tickets)}** matching tickets for this issue:\n"]
+            for idx, item in enumerate(ticket.related_tickets, start=1):
+                t_tech = item.technician or "Unassigned"
+                lines.append(
+                    f"{idx}. **`{item.ticket_id}`**{sim_note_en} — {item.subject} | "
+                    f"**Status:** {item.status} | **Priority:** {item.priority} | **Technician:** {t_tech}"
+                )
+            return "\n".join(lines)
+
+        tech = ticket.technician or ("غير معيّن" if lang == "ar" else "Unassigned")
+
+        if lang == "ar":
+            return (
+                f"إليك الحالة الحالية للتذكرة `{ticket.ticket_id}`{sim_note_ar}:\n\n"
+                f"- **الموضوع:** {ticket.subject}\n"
+                f"- **الحالة:** {ticket.status}\n"
+                f"- **الأولوية:** {ticket.priority}\n"
+                f"- **الفني المسؤول:** {tech}"
+            )
+        return (
+            f"Here is the current status for ticket `{ticket.ticket_id}`{sim_note_en}:\n\n"
+            f"- **Subject:** {ticket.subject}\n"
+            f"- **Status:** {ticket.status}\n"
+            f"- **Priority:** {ticket.priority}\n"
+            f"- **Assigned Technician:** {tech}"
         )

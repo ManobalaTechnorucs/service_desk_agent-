@@ -8,3 +8,7 @@ data/*.db
 .pytest_cache/
 .deepeval/
 *.log
+frontend/node_modules/
+frontend/dist/
+deploy/*.zip
+teams_app/*.zip

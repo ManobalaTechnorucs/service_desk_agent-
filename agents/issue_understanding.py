@@ -12,6 +12,7 @@ from agents.language_handler import detect_language, resolve_preferred_language
 from prompts.issue_extraction import ISSUE_EXTRACTION_SYSTEM_PROMPT
 from rag.text_extractor import normalize_for_search
 from schemas.issue_schema import ConversationState, ExtractedIssue, LanguageCode, MessageIntent
+from schemas.ticket_schema import TicketLifecycleState
 
 if TYPE_CHECKING:
     from api_clients.llm_client import LLMClient
@@ -54,6 +55,31 @@ _NON_IT_PATTERNS = [
 ]
 
 # Bilingual concept normalization dictionary for offline/fallback query expansion
+_TICKET_CREATE_RE = re.compile(
+    r"(?i)(?:\b(?:create|open|make|submit|raise|log)\s+(?:a\s+)?(?:support\s+)?ticket\b|"
+    r"\b(?:arrange|send)\s+(?:a\s+)?technician\b|"
+    r"(?:افتح|انشئ|اعمل|ارسل)\s+تذكرة)"
+)
+_CONFIRM_PHRASES = [
+    r"^(?:1|confirm(?:\s*&\s*send)?|yes|yep|yeah|ok|okay|sure|go ahead|submit(?:\s+it)?|send(?:\s+it)?|please\s+submit|do\s+it|approved?)$",
+    r"\b(?:confirm\s*&\s*send|yes\s+send|yes\s+submit|go\s+ahead|submit\s+(?:the\s+)?ticket|send\s+(?:the\s+)?ticket|please\s+send|ok\s+send)\b",
+    r"(?:نعم|ايوه|ايوا|موافق|تاكيد|تأكيد\s*وإرسال|اكيد|تمام\s*(?:ارسل|ابعت|ابعتها)|ارسل(?:ها)?(?:\s+التذكرة)?|ابعت(?:ها)?)",
+]
+_CANCEL_PHRASES = [
+    r"^(?:3|cancel|no|nope|stop|abort|nevermind|never mind|don't send|do not send)$",
+    r"\b(?:cancel\s+(?:the\s+)?ticket|don't\s+submit|do\s+not\s+submit|don't\s+send|no\s+thanks)\b",
+    r"(?:لا(?:\s+ترسل)?|الغاء|إلغاء|ما\s*بدي|لا\s*تفتح|خلاص\s*(?:الغ|لا))",
+]
+_EDIT_PHRASES = [
+    r"^(?:2|edit|modify|change|update)$",
+    r"\b(?:edit|modify|change|update)\s+(?:the\s+)?(?:subject|title|description|priority|category|ticket|it)\b",
+    r"(?:تعديل|عدّل|عدل|غير|تغيير).*(?:الموضوع|الوصف|الاولوية|الأولوية|الفئة|التذكرة)?",
+]
+_AMBIGUOUS_CONFIRM_PHRASES = [
+    r"\b(?:maybe|not sure|hmm+|i think so|possibly|wait|hold on|let me think)\b",
+    r"(?:ربما|مش\s*متاكد|لست\s*متاكد|ممكن|انتظر)",
+]
+
 _CONCEPT_MAP: list[tuple[list[str], str, str, str | None, str | None]] = [
     (
         ["slow", "lag", "lagging", "hang", "hanging", "freeze", "freezing", "not working fast", "بطيء", "بطيئه", "يعلق", "تجميد", "ثقيل"],
@@ -93,6 +119,14 @@ _CONCEPT_MAP: list[tuple[list[str], str, str, str | None, str | None]] = [
 ]
 
 _ERROR_CODE_RE = re.compile(r"\b(?:0x[0-9a-fA-F]+|ERR_[A-Z0-9_]+|[A-Z]{2,6}-\d{2,5}|error\s+\d{3,4})\b", re.I)
+_TICKET_STATUS_RE = re.compile(
+    r"(?i)(?:\b(?:status|check|track|update|show|view|get|find|latest|last)\b.*\b(?:ticket|request|id)\b|"
+    r"\b(?:ticket|request)\b.*\b(?:status|update|details)\b|"
+    r"\b(?:what\s+happened|any\s+update|what\s+is\s+the\s+status|status\s+of|update\s+on)\b.*\b(?:issue|problem|ticket|request|laptop|chrome|outlook|vpn|printer|wifi|wi-fi)\b|"
+    r"(?:حالة|متابعة|تحديث|عرض|اخر|آخر).*(?:التذكرة|الطلب|تذكرة)|(?:التذكرة|الطلب).*(?:حالة|وين وصلت)|"
+    r"(?:ماذا\s+حدث|شو\s+صار|اي\s+تحديث).*(?:مشكلة|التذكرة|الطلب))"
+)
+_TICKET_ID_RE = re.compile(r"\b(SIM-SD-\d+|#?\d{1,20})\b", re.I)
 
 
 class IssueUnderstandingService:
@@ -140,12 +174,18 @@ class IssueUnderstandingService:
         preferred_lang: str,
     ) -> ExtractedIssue:
         assert self.llm_client is not None
+        has_pending_confirmation = (
+            state.pending_ticket_draft is not None
+            and state.pending_ticket_draft.lifecycle_state == TicketLifecycleState.PENDING_CONFIRMATION
+        )
         context = {
             "user_message": user_message,
             "previous_preferred_language": state.preferred_language,
             "current_issue": state.current_issue,
             "awaiting_resolution_confirmation": state.awaiting_resolution_confirmation,
             "pending_clarification": state.pending_clarification,
+            "pending_ticket_confirmation": has_pending_confirmation,
+            "pending_ticket_subject": state.pending_ticket_draft.subject if has_pending_confirmation and state.pending_ticket_draft else None,
         }
         raw_json = await self.llm_client.chat_json(
             system_prompt=ISSUE_EXTRACTION_SYSTEM_PROMPT,
@@ -167,6 +207,76 @@ class IssueUnderstandingService:
         norm = normalize_for_search(user_message)
         stripped = norm.strip("?!.,، ")
 
+        has_pending_confirmation = (
+            state.pending_ticket_draft is not None
+            and state.pending_ticket_draft.lifecycle_state == TicketLifecycleState.PENDING_CONFIRMATION
+        )
+
+        # 0. Handle pending ticket confirmation responses first (before generic greetings/resolved/issues)
+        if has_pending_confirmation:
+            explicit_resolved_while_pending = [
+                r"\b(worked|fixed|resolved|solved|it works|working now)\b",
+                r"(انحلت|تم الحل|اشتغل|يعمل الان|شكراً انحلت)",
+            ]
+            if any(re.search(pat, norm, re.IGNORECASE) for pat in explicit_resolved_while_pending):
+                return ExtractedIssue(
+                    intent=MessageIntent.FOLLOW_UP_RESOLVED,
+                    detected_language=detected_lang,
+                    preferred_response_language=preferred_lang,  # type: ignore[arg-type]
+                    normalized_issue=state.current_issue or user_message.strip(),
+                )
+            if any(re.search(pat, norm, re.IGNORECASE) for pat in _EDIT_PHRASES):
+                edit_prio = None
+                if "urgent" in norm or "عاجل" in norm:
+                    edit_prio = "Urgent"
+                elif "high" in norm or "عالي" in norm or "مرتفع" in norm:
+                    edit_prio = "High"
+                elif "low" in norm or "منخفض" in norm:
+                    edit_prio = "Low"
+                elif "medium" in norm or "متوسط" in norm:
+                    edit_prio = "Medium"
+
+                edit_subj = None
+                subj_m = re.search(r"(?i)(?:subject|title)\s*(?:to|=|:)\s*(.+)$", user_message.strip())
+                if subj_m:
+                    edit_subj = subj_m.group(1).strip()
+
+                edit_cat = None
+                cat_m = re.search(r"(?i)category\s*(?:to|=|:)\s*([A-Za-z0-9 &/_-]+)", user_message.strip())
+                if cat_m:
+                    edit_cat = cat_m.group(1).strip()
+
+                return ExtractedIssue(
+                    intent=MessageIntent.TICKET_EDIT,
+                    detected_language=detected_lang,
+                    preferred_response_language=preferred_lang,  # type: ignore[arg-type]
+                    normalized_issue=user_message.strip(),
+                    ticket_edit_subject=edit_subj,
+                    ticket_edit_priority=edit_prio,  # type: ignore[arg-type]
+                    ticket_edit_category=edit_cat,
+                )
+            if any(re.search(pat, norm, re.IGNORECASE) for pat in _CANCEL_PHRASES):
+                return ExtractedIssue(
+                    intent=MessageIntent.TICKET_CANCEL,
+                    detected_language=detected_lang,
+                    preferred_response_language=preferred_lang,  # type: ignore[arg-type]
+                    normalized_issue=user_message.strip(),
+                )
+            if any(re.search(pat, norm, re.IGNORECASE) for pat in _CONFIRM_PHRASES):
+                return ExtractedIssue(
+                    intent=MessageIntent.TICKET_CONFIRM,
+                    detected_language=detected_lang,
+                    preferred_response_language=preferred_lang,  # type: ignore[arg-type]
+                    normalized_issue=user_message.strip(),
+                )
+            if any(re.search(pat, norm, re.IGNORECASE) for pat in _AMBIGUOUS_CONFIRM_PHRASES):
+                return ExtractedIssue(
+                    intent=MessageIntent.TICKET_AMBIGUOUS,
+                    detected_language=detected_lang,
+                    preferred_response_language=preferred_lang,  # type: ignore[arg-type]
+                    normalized_issue=user_message.strip(),
+                )
+
         # 1. Greetings / casual
         if stripped in _GREETING_PATTERNS or len(stripped) <= 2 and stripped in {"hi", "ok"}:
             return ExtractedIssue(
@@ -185,6 +295,27 @@ class IssueUnderstandingService:
                 normalized_issue=user_message.strip(),
                 category_hint="Security",
                 subcategory_hint="Incident",
+            )
+
+        # 2.5 Ticket status inquiry
+        if _TICKET_STATUS_RE.search(user_message):
+            id_match = _TICKET_ID_RE.search(user_message)
+            extracted_tid = id_match.group(1).lstrip("#") if id_match else None
+            return ExtractedIssue(
+                intent=MessageIntent.TICKET_STATUS_INQUIRY,
+                detected_language=detected_lang,
+                preferred_response_language=preferred_lang,  # type: ignore[arg-type]
+                normalized_issue=user_message.strip(),
+                ticket_id=extracted_tid,
+            )
+
+        # 2.6 Direct ticket creation request
+        if _TICKET_CREATE_RE.search(user_message):
+            return ExtractedIssue(
+                intent=MessageIntent.TICKET_CREATE_REQUEST,
+                detected_language=detected_lang,
+                preferred_response_language=preferred_lang,  # type: ignore[arg-type]
+                normalized_issue=state.current_issue or user_message.strip(),
             )
 
         # 3. Non-IT unrelated
@@ -272,24 +403,34 @@ class IssueUnderstandingService:
                     is_new_topic=False,
                 )
 
-        # 6. Ambiguity check (only when essential info is truly missing)
+        # 6. Ambiguity check (only when message has zero actionable IT context)
         vague_phrases = {
             "it is not working", "its not working", "not working", "help me", "i have an issue",
             "i have a problem", "something is broken", "لا يعمل", "عندي مشكلة", "ساعدني", "مش شغال",
         }
-        if stripped in vague_phrases or (len(stripped.split()) <= 3 and not matched_en_queries and not application and not device and not error_codes):
-            clarification = (
-                "هل يمكنك توضيح الجهاز أو التطبيق الذي تواجه المشكلة فيه وما هي الأعراض أو رسالة الخطأ؟"
-                if preferred_lang == "ar"
-                else "Could you share which device or application is affected and what symptoms or error message you see?"
-            )
+        has_context = bool(matched_en_queries or application or device or error_codes or state.device or state.application)
+        if stripped in vague_phrases or (len(stripped.split()) <= 3 and not has_context):
+            if state.device or state.application:
+                clarification = (
+                    "ما هي الأعراض أو رسالة الخطأ التي تظهر لك؟"
+                    if preferred_lang == "ar"
+                    else "What symptoms or error message are you seeing?"
+                )
+                missing = ["symptoms"]
+            else:
+                clarification = (
+                    "ما هو الجهاز أو التطبيق الذي تواجه المشكلة فيه؟"
+                    if preferred_lang == "ar"
+                    else "Which device or application is affected?"
+                )
+                missing = ["device_or_application"]
             return ExtractedIssue(
                 intent=MessageIntent.IT_ISSUE,
                 detected_language=detected_lang,
                 preferred_response_language=preferred_lang,  # type: ignore[arg-type]
                 normalized_issue=user_message.strip(),
                 is_ambiguous=True,
-                missing_information=["device_or_application", "symptoms"],
+                missing_information=missing,
                 clarification_question=clarification,
                 is_new_topic=is_new_topic,
             )

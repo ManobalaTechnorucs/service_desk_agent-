@@ -3,21 +3,29 @@
 from __future__ import annotations
 
 import html
+import re
+import threading
+import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Any
 
 import httpx
 import structlog
 
+from observability.metrics import metrics_collector
 from rag.document_loader import LoadedDocument, compute_content_hash
 from rag.text_extractor import ExtractedPage, extract_from_html
 from schemas.retrieval_schema import DocumentMetadata, RetrievedChunk
+from security.sanitizer import contains_sensitive_secret, redact_sensitive_data
 
 logger = structlog.get_logger(__name__)
 
+_INTERNAL_IP_OR_HOST_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b|\b[A-Za-z0-9\-]+\.(?:local|internal|corp)\b", re.I)
+
 
 class StackExchangeClient:
-    """Retrieves accepted IT troubleshooting Q&As from Super User via Stack Exchange API v2.3."""
+    """Retrieves accepted IT troubleshooting Q&As from Super User with bounded TTL caching."""
 
     def __init__(
         self,
@@ -26,11 +34,18 @@ class StackExchangeClient:
         site: str = "superuser",
         api_key: str = "",
         timeout_seconds: float = 8.0,
+        cache_ttl_seconds: int = 300,
+        cache_max_entries: int = 128,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.site = site
         self.api_key = api_key
         self.timeout_seconds = timeout_seconds
+        self.cache_ttl_seconds = cache_ttl_seconds
+        self.cache_max_entries = cache_max_entries
+        self._cache: OrderedDict[str, tuple[float, list[RetrievedChunk]]] = OrderedDict()
+        self._cache_lock = threading.Lock()
+        self._backoff_until: float = 0.0
 
     def _base_params(self) -> dict[str, Any]:
         params: dict[str, Any] = {
@@ -47,10 +62,34 @@ class StackExchangeClient:
         *,
         max_results: int = 3,
     ) -> list[RetrievedChunk]:
-        """Search Super User for accepted Q&As and return them as RetrievedChunk objects."""
+        """Search Super User for accepted Q&As with PII scrubbing, caching, and backoff."""
         if not query or not query.strip():
             return []
 
+        if contains_sensitive_secret(query):
+            logger.warning("stackexchange_blocked_sensitive_query")
+            return []
+
+        sanitized_query = _INTERNAL_IP_OR_HOST_RE.sub("", redact_sensitive_data(query)).strip()
+        if not sanitized_query:
+            return []
+
+        cache_key = f"{sanitized_query.lower()}::{max_results}"
+        now = time.monotonic()
+        with self._cache_lock:
+            cached = self._cache.get(cache_key)
+            if cached is not None:
+                expires_at, cached_chunks = cached
+                if now < expires_at:
+                    self._cache.move_to_end(cache_key)
+                    metrics_collector.record_cache(hit=True)
+                    return [c.model_copy() for c in cached_chunks]
+                del self._cache[cache_key]
+            if now < self._backoff_until:
+                logger.warning("stackexchange_backoff_active")
+                return []
+
+        metrics_collector.record_cache(hit=False)
         try:
             with httpx.Client(timeout=self.timeout_seconds) as client:
                 search_params = {
@@ -59,13 +98,16 @@ class StackExchangeClient:
                     "sort": "relevance",
                     "accepted": "True",
                     "pagesize": max_results,
-                    "q": query.strip(),
+                    "q": sanitized_query,
                 }
                 resp = client.get(f"{self.base_url}/search/advanced", params=search_params)
                 resp.raise_for_status()
                 data = resp.json()
+                if "backoff" in data:
+                    self._backoff_until = time.monotonic() + int(data["backoff"])
                 items = data.get("items") or []
                 if not items:
+                    metrics_collector.record_external_api(success=True)
                     return []
 
                 question_ids = [
@@ -90,6 +132,8 @@ class StackExchangeClient:
                 )
                 ans_resp.raise_for_status()
                 ans_data = ans_resp.json()
+                if "backoff" in ans_data:
+                    self._backoff_until = time.monotonic() + int(ans_data["backoff"])
                 answers_by_qid = self._index_best_answers(ans_data.get("items") or [])
 
                 chunks: list[RetrievedChunk] = []
@@ -103,9 +147,17 @@ class StackExchangeClient:
                     chunk = self._to_retrieved_chunk(q_item, best_ans, rank_index=idx)
                     if chunk is not None:
                         chunks.append(chunk)
+
+                with self._cache_lock:
+                    self._cache[cache_key] = (time.monotonic() + self.cache_ttl_seconds, chunks)
+                    while len(self._cache) > self.cache_max_entries:
+                        self._cache.popitem(last=False)
+
+                metrics_collector.record_external_api(success=True)
                 return chunks
         except Exception as exc:
-            logger.warning("stackexchange_retrieval_failed", query=query, error=str(exc))
+            metrics_collector.record_external_api(success=False)
+            logger.warning("stackexchange_retrieval_failed", error=str(exc))
             return []
 
     def fetch_as_documents(self, query: str, *, max_results: int = 5) -> list[LoadedDocument]:

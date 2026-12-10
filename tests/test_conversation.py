@@ -67,14 +67,23 @@ async def test_follow_up_failure_escalates_and_topic_switch_searches_new_issue(t
     assert t1.action_taken == "provide_solution"
     assert t1.document_ids == ["KB-001"]
 
-    # Turn 2: User already tried that -> ticket created
+    # Turn 2: User already tried that -> ticket draft prepared for confirmation
     t2 = await agent.handle_message(
         user_id="alice",
         conversation_id="c1",
         message="I already tried that",
     )
-    assert t2.action_taken == "ticket_created_after_failure"
-    assert t2.ticket is not None and t2.ticket.success is True
+    assert t2.action_taken == "pending_ticket_confirmation"
+    assert t2.ticket is None
+
+    # Turn 2b: User confirms ticket submission
+    t2b = await agent.handle_message(
+        user_id="alice",
+        conversation_id="c1",
+        message="Confirm & Send",
+    )
+    assert t2b.action_taken == "create_ticket"
+    assert t2b.ticket is not None and t2b.ticket.success is True
 
     # Turn 3: User switches topic -> searches Outlook
     t3 = await agent.handle_message(
