@@ -11,11 +11,11 @@ from agents.service_desk_agent import ServiceDeskAgent
 from api_clients.mock_ticket_client import MockTicketClient
 from config import Settings
 from database.conversation_store import ConversationStore
+from rag.azure_search_store import InMemoryVectorStore
 from rag.embeddings import DeterministicTestEmbeddingProvider
 from rag.reranker import DocumentReranker
 from rag.retriever import HybridRetriever
 from rag.solution_validator import SolutionValidator
-from rag.vector_store import ChromaVectorStore
 from scripts.ingest_documents import ingest_knowledge_base
 from services.conversation_service import ConversationService
 from services.ticket_service import TicketService
@@ -35,14 +35,12 @@ def _build_test_agent(tmp_path: Path) -> ServiceDeskAgent:
         encoding="utf-8",
     )
     settings = Settings(
-        chroma_db_path=tmp_path / "chroma",
-        chroma_collection="conv_test_kb",
         database_url=f"sqlite:///{tmp_path / 'conv.db'}",
         min_relevance_threshold=0.2,
     )
     provider = DeterministicTestEmbeddingProvider()
-    ingest_knowledge_base(kb_dir, settings, embedding_provider=provider)
-    store = ChromaVectorStore(settings.chroma_db_path, settings.chroma_collection, provider)
+    store = InMemoryVectorStore(provider)
+    ingest_knowledge_base(kb_dir, settings, embedding_provider=provider, vector_store=store)
 
     return ServiceDeskAgent(
         issue_understanding=IssueUnderstandingService(llm_client=None),

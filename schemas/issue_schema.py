@@ -34,10 +34,21 @@ class MessageIntent(str, Enum):
     PROMPT_INJECTION = "prompt_injection"
 
 
+class ConversationTransition(str, Enum):
+    NEW_ISSUE = "new_issue"
+    FOLLOW_UP_EXISTING = "follow_up_existing"
+    ADDITIONAL_INFO_EXISTING = "additional_info_existing"
+    AMBIGUOUS_ISSUE = "ambiguous_issue"
+    ISSUE_RESOLUTION = "issue_resolution"
+    TICKET_ESCALATION = "ticket_escalation"
+    GENERAL_CONVERSATION = "general_conversation"
+
+
 class ExtractedIssue(BaseModel):
     """Structured representation of a user's IT issue."""
 
     intent: MessageIntent = MessageIntent.IT_ISSUE
+    transition_type: ConversationTransition = ConversationTransition.NEW_ISSUE
     detected_language: LanguageCode = LanguageCode.ENGLISH
     preferred_response_language: Literal["en", "ar"] = "en"
     normalized_issue: str = ""
@@ -92,3 +103,17 @@ class ConversationState(BaseModel):
     pending_ticket_draft: TicketDraft | None = None
     history: list[ConversationTurn] = Field(default_factory=list)
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+    def reset_issue_context(self) -> None:
+        """Clear issue-specific state when transitioning to a new issue while preserving user/session identity."""
+        self.current_issue = None
+        self.normalized_issue = None
+        self.device = None
+        self.application = None
+        self.error_messages = []
+        self.retrieved_document_ids = []
+        self.suggested_steps = []
+        self.awaiting_resolution_confirmation = False
+        self.solution_worked = None
+        self.pending_clarification = None
+        self.pending_missing_fields = []

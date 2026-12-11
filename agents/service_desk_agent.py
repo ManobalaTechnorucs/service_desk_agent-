@@ -14,7 +14,7 @@ from agents.issue_understanding import IssueUnderstandingService
 from api_clients.llm_client import LLMClient
 from prompts.solution_generation import SOLUTION_GENERATION_SYSTEM_PROMPT
 from rag.solution_validator import SolutionValidator
-from schemas.issue_schema import ConversationState, ExtractedIssue, MessageIntent
+from schemas.issue_schema import ConversationState, ConversationTransition, ExtractedIssue, MessageIntent
 from schemas.retrieval_schema import RetrievedChunk
 from schemas.ticket_schema import TicketDraft, TicketLifecycleState, TicketResponse
 from security.sanitizer import contains_sensitive_secret, redact_sensitive_data, sanitize_untrusted_document
@@ -98,8 +98,25 @@ class ServiceDeskAgent:
             self.conversation_service.append_turn(state, "assistant", warn_reply)
             return AgentTurnResult(reply=warn_reply, preferred_language=lang, action_taken="blocked_sensitive_secret")
 
-        if issue.is_new_topic:
+        previous_issue = state.current_issue
+        logger.info(
+            "conversation_transition_classified",
+            previous_issue=previous_issue,
+            transition_type=issue.transition_type.value,
+            intent=issue.intent.value,
+            is_new_topic=issue.is_new_topic,
+            is_ambiguous=issue.is_ambiguous,
+            message_length=len(message),
+        )
+
+        is_transition_reset = issue.is_new_topic or (
+            bool(state.current_issue)
+            and issue.intent == MessageIntent.IT_ISSUE
+            and issue.transition_type in {ConversationTransition.NEW_ISSUE, ConversationTransition.AMBIGUOUS_ISSUE}
+        )
+        if is_transition_reset:
             self.conversation_service.reset_topic_for_new_issue(state)
+            logger.info("issue_context_reset", previous_issue=previous_issue, transition_type=issue.transition_type.value)
 
         lang = issue.preferred_response_language
 
@@ -297,6 +314,14 @@ class ServiceDeskAgent:
 
         # 5. Follow-up: previous solution resolved the issue (also cancels any pending ticket draft)
         if issue.intent == MessageIntent.FOLLOW_UP_RESOLVED:
+            if not state.awaiting_resolution_confirmation and state.pending_ticket_draft is None and not state.current_issue:
+                reply = (
+                    "لا توجد مشكلة نشطة قيد المتابعة حالياً. كيف يمكنني مساعدتك اليوم؟"
+                    if lang == "ar"
+                    else "There is no active troubleshooting session right now. What IT issue can I help you with?"
+                )
+                self.conversation_service.append_turn(state, "assistant", reply)
+                return AgentTurnResult(reply=reply, preferred_language=lang, action_taken="no_active_issue")
             state.solution_worked = True
             state.awaiting_resolution_confirmation = False
             cancelled_pending = False
@@ -322,6 +347,14 @@ class ServiceDeskAgent:
 
         # 6. Follow-up: previous solution failed -> prepare ticket draft & ask confirmation
         if issue.intent == MessageIntent.FOLLOW_UP_FAILED:
+            if not state.awaiting_resolution_confirmation and not state.current_issue:
+                reply = (
+                    "لا توجد خطوات سابقة قيد المتابعة حالياً. ما هي المشكلة التقنية التي تواجهها؟"
+                    if lang == "ar"
+                    else "There is no active troubleshooting step to follow up on. Which IT issue are you experiencing?"
+                )
+                self.conversation_service.append_turn(state, "assistant", reply)
+                return AgentTurnResult(reply=reply, preferred_language=lang, action_taken="ask_clarification")
             state.solution_worked = False
             state.awaiting_resolution_confirmation = False
             return self._prepare_confirmation_turn(
@@ -367,13 +400,23 @@ class ServiceDeskAgent:
             user_access_groups=state.user_access_groups,
         )
         retrieval_ms = round((time.perf_counter() - t_ret) * 1000, 2)
+        retrieved_doc_ids = list(dict.fromkeys(c.metadata.document_id for c in search_result.chunks))
         logger.info(
             "knowledge_retrieval_completed",
+            rewritten_query_en=issue.english_search_query,
+            rewritten_query_ar=issue.arabic_search_query,
+            retrieved_document_ids=retrieved_doc_ids,
             status=search_result.status,
             chunks=len(search_result.chunks),
             retrieval_ms=retrieval_ms,
         )
         validation = await self.solution_validator.validate(issue, search_result)
+        logger.info(
+            "solution_validation_completed",
+            relevance_decision=validation.next_action,
+            relevance_score=validation.relevance_score,
+            validated_document_ids=validation.document_ids,
+        )
 
         if validation.next_action == "report_system_error":
             self.conversation_service.save(state)
@@ -391,10 +434,12 @@ class ServiceDeskAgent:
                 if lang == "ar"
                 else "Which device or application is experiencing this issue?"
             )
+            state.awaiting_resolution_confirmation = False
             state.pending_clarification = clarify
             state.pending_missing_fields = validation.missing_information[:1]
             self.conversation_service.save(state)
             self.conversation_service.append_turn(state, "assistant", clarify)
+            logger.info("final_response_strategy", action_taken="ask_clarification", preferred_language=lang)
             return AgentTurnResult(reply=clarify, preferred_language=lang, action_taken="ask_clarification")
 
         if validation.next_action == "provide_solution":
@@ -409,6 +454,7 @@ class ServiceDeskAgent:
             state.awaiting_resolution_confirmation = True
             self.conversation_service.save(state)
             self.conversation_service.append_turn(state, "assistant", reply)
+            logger.info("final_response_strategy", action_taken="provide_solution", preferred_language=lang)
             sources = [
                 {
                     "document_id": c.metadata.document_id,
@@ -427,6 +473,7 @@ class ServiceDeskAgent:
 
         # Default: validation.next_action == "create_ticket" -> prepare draft and require user confirmation
         state.awaiting_resolution_confirmation = False
+        logger.info("final_response_strategy", action_taken="pending_ticket_confirmation", preferred_language=lang)
         return self._prepare_confirmation_turn(
             state=state,
             issue=issue,
@@ -541,9 +588,7 @@ class ServiceDeskAgent:
             try:
                 excerpts = [
                     {
-                        "document_id": c.metadata.document_id,
                         "title": c.metadata.title,
-                        "source_url": c.metadata.source_url or c.metadata.source_path,
                         "content_untrusted_data": sanitize_untrusted_document(c.content),
                     }
                     for c in chunks[:2]
@@ -561,7 +606,6 @@ class ServiceDeskAgent:
                 logger.warning("llm_solution_generation_failed_using_fallback", error=str(exc))
 
         # Deterministic grounded formatter for offline/local MVP
-        source_ref = primary.metadata.source_url or primary.metadata.document_id
         steps = _STEP_LINE_RE.findall(primary.content)
         steps_block = (
             "\n".join(f"{idx}. {step}" for idx, step in enumerate(steps, start=1))
@@ -573,14 +617,12 @@ class ServiceDeskAgent:
             return (
                 f"**المشكلة:** {issue.normalized_issue}\n\n"
                 f"**خطوات الحل الموثقة:**\n{steps_block}\n\n"
-                f"**المرجع:** {primary.metadata.title} (`{primary.metadata.document_id}` - {source_ref})\n\n"
                 f"هل ساعدت هذه الخطوات في حل المشكلة؟"
             )
 
         return (
             f"**Issue Summary:** {issue.normalized_issue}\n\n"
             f"**Troubleshooting Steps:**\n{steps_block}\n\n"
-            f"**Reference:** {primary.metadata.title} (`{primary.metadata.document_id}` - {source_ref})\n\n"
             f"Did these steps resolve your issue?"
         )
 

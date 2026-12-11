@@ -24,11 +24,11 @@ from api_clients.stackexchange_client import StackExchangeClient
 from config import Settings, get_settings
 from database.conversation_store import ConversationStore
 from observability.metrics import configure_logging, metrics_collector
+from rag.azure_search_store import AzureAISearchStore
 from rag.embeddings import create_embedding_provider
 from rag.reranker import DocumentReranker
 from rag.retriever import HybridRetriever
 from rag.solution_validator import SolutionValidator
-from rag.vector_store import ChromaVectorStore
 from security.auth import enforce_org_access, resolve_authorized_groups, verify_api_key
 from security.rate_limiter import SlidingWindowRateLimiter
 from services.conversation_service import ConversationService
@@ -45,11 +45,7 @@ def build_agent(settings: Settings | None = None) -> ServiceDeskAgent:
 
     llm_client = LLMClient(cfg)
     embedding_provider = create_embedding_provider(cfg)
-    vector_store = ChromaVectorStore(
-        persist_directory=cfg.chroma_db_path,
-        collection_name=cfg.chroma_collection,
-        embedding_provider=embedding_provider,
-    )
+    vector_store = AzureAISearchStore.from_settings(cfg, embedding_provider)
     retriever = HybridRetriever(vector_store=vector_store)
     reranker = DocumentReranker()
     stackexchange_client = (
@@ -224,6 +220,7 @@ async def health_check() -> dict[str, str]:
         "status": "ok",
         "mock_ticketing": str(settings.mock_ticketing_enabled).lower(),
         "azure_openai_configured": str(settings.has_azure_openai_chat).lower(),
+        "azure_search_configured": str(settings.has_azure_search).lower(),
         "auth_enforced": str(bool(settings.api_auth_key.strip())).lower(),
     }
 

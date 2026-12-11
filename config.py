@@ -34,9 +34,14 @@ class Settings(BaseSettings):
     local_embedding_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
     use_local_embeddings: bool = True
 
-    # ChromaDB
-    chroma_db_path: Path = Field(default=PROJECT_ROOT / "data" / "chroma_db")
-    chroma_collection: str = "service_desk_kb"
+    # Azure AI Search
+    azure_search_endpoint: str = ""
+    azure_search_api_key: str = ""
+    azure_search_admin_key: str = ""
+    azure_search_index_name: str = "service-desk-index"
+    azure_search_use_managed_identity: bool = False
+    azure_search_semantic_config: str = "service-desk-semantic-config"
+    azure_search_enable_semantic_ranking: bool = True
 
     # ManageEngine ServiceDesk Plus
     manageengine_deployment_type: Literal["cloud", "on_premises", ""] = "cloud"
@@ -99,6 +104,10 @@ class Settings(BaseSettings):
         )
 
     @property
+    def has_azure_search(self) -> bool:
+        return bool(self.azure_search_endpoint.strip())
+
+    @property
     def has_azure_openai_embeddings(self) -> bool:
         return bool(
             self.azure_openai_endpoint
@@ -144,5 +153,5 @@ class Settings(BaseSettings):
 def get_settings() -> Settings:
     """Return cached application settings instance."""
     settings = Settings()
-    settings.chroma_db_path.mkdir(parents=True, exist_ok=True)
+    Path(settings.database_url.removeprefix("sqlite:///")).parent.mkdir(parents=True, exist_ok=True)
     return settings

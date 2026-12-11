@@ -146,10 +146,24 @@ class SolutionValidator:
 
         # Check application/device mismatch (e.g., user asks about Slack, top doc is Outlook)
         issue_app = (issue.application or "").lower()
+        issue_device = (issue.device or "").lower()
         top_text_lower = f"{top_chunk.metadata.title} {top_chunk.content}".lower()
         app_mismatch = bool(issue_app and issue_app not in top_text_lower and score < 0.65)
+        device_mismatch = bool(
+            issue_device
+            and issue_device not in {"laptop", "computer", "system"}
+            and issue_device not in top_text_lower
+            and score < 0.65
+        )
+        # Prevent forcing an answer from unrelated low-score chunks with zero keyword overlap
+        query_terms = {
+            t
+            for t in re.findall(r"[a-zA-Z0-9\u0600-\u06FF-]{3,}", f"{issue.english_search_query} {issue.normalized_issue}".lower())
+            if t not in {"with", "from", "this", "that", "have", "what", "when", "your", "the", "and", "for", "not", "are", "issue", "problem", "error", "working"}
+        }
+        topic_mismatch = bool(score < 0.45 and query_terms and not any(t in top_text_lower for t in query_terms))
 
-        # When the query is genuinely contentless/ambiguous (e.g. "it is not working"),
+        # When the query is genuinely contentless/ambiguous (e.g. "it is not working", "my system is broken"),
         # do not treat a weak keyword overlap (< 0.65) as a confident solution.
         if issue.is_ambiguous and issue.missing_information and score < 0.65:
             return SolutionValidationResult(
@@ -161,7 +175,7 @@ class SolutionValidator:
                 next_action="ask_clarification",
             )
 
-        if score >= self.min_relevance_threshold and actionable and not app_mismatch:
+        if score >= self.min_relevance_threshold and actionable and not app_mismatch and not device_mismatch and not topic_mismatch:
             doc_ids = list(
                 dict.fromkeys(
                     c.metadata.document_id

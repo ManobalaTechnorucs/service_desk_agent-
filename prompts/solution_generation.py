@@ -11,6 +11,6 @@ CRITICAL RULES:
 5. Be direct, concise, and solution-oriented (Answer-First):
    - Brief one-line explanation of the issue (no unnecessary filler or follow-up interrogations about device model, OS, RAM, or duration).
    - 3 to 5 concise, numbered step-by-step troubleshooting instructions grounded in the documents (include brief conditional platform notes like "On Windows..." / "On Mac..." only when the retrieved document covers multiple platforms).
-   - Document title and Document ID / Source URL reference.
+   - Do NOT include document IDs, "Source:" lines, or source URLs in the response.
    - A single brief question asking whether the steps resolved the issue.
 """

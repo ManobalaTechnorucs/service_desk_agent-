@@ -12,11 +12,11 @@ from api_clients.llm_client import LLMClient
 from api_clients.mock_ticket_client import MockTicketClient
 from config import get_settings
 from database.conversation_store import ConversationStore
+from rag.azure_search_store import AzureAISearchStore
 from rag.embeddings import create_embedding_provider
 from rag.reranker import DocumentReranker
 from rag.retriever import HybridRetriever
 from rag.solution_validator import SolutionValidator
-from rag.vector_store import ChromaVectorStore
 from schemas.ticket_schema import TicketRequest
 from services.conversation_service import ConversationService
 from services.ticket_service import TicketService
@@ -31,11 +31,7 @@ def _build_live_semantic_agent(tmp_path: Path) -> tuple[ServiceDeskAgent, Ticket
 
     llm_client = LLMClient(cfg)
     embedding_provider = create_embedding_provider(cfg)
-    vector_store = ChromaVectorStore(
-        persist_directory=cfg.chroma_db_path,
-        collection_name=cfg.chroma_collection,
-        embedding_provider=embedding_provider,
-    )
+    vector_store = AzureAISearchStore.from_settings(cfg, embedding_provider)
     knowledge_tool = KnowledgeSearchTool(
         retriever=HybridRetriever(vector_store=vector_store),
         reranker=DocumentReranker(),

@@ -1,4 +1,4 @@
-"""Incremental knowledge base ingestion script for ChromaDB."""
+"""Incremental knowledge base ingestion script for Azure AI Search."""
 
 from __future__ import annotations
 
@@ -15,10 +15,10 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from api_clients.stackexchange_client import StackExchangeClient
 from config import Settings, get_settings
+from rag.azure_search_store import AzureAISearchStore, IngestionStats
 from rag.chunking import chunk_document
 from rag.document_loader import DocumentLoader
 from rag.embeddings import EmbeddingProvider, create_embedding_provider
-from rag.vector_store import ChromaVectorStore, IngestionStats
 
 logger = structlog.get_logger(__name__)
 
@@ -28,17 +28,14 @@ def ingest_knowledge_base(
     settings: Settings,
     *,
     embedding_provider: EmbeddingProvider | None = None,
+    vector_store: object | None = None,
     sync_deletions: bool = True,
     force_reindex: bool = False,
     superuser_queries: list[str] | None = None,
 ) -> IngestionStats:
-    """Ingest documents incrementally from kb_dir (and optional Super User queries) into ChromaDB."""
+    """Ingest documents incrementally from kb_dir (and optional Super User queries) into Azure AI Search."""
     provider = embedding_provider or create_embedding_provider(settings)
-    vector_store = ChromaVectorStore(
-        persist_directory=settings.chroma_db_path,
-        collection_name=settings.chroma_collection,
-        embedding_provider=provider,
-    )
+    store: object = vector_store or AzureAISearchStore.from_settings(settings, provider)
     loader = DocumentLoader()
     docs = loader.load_directory(kb_dir)
 
@@ -52,10 +49,11 @@ def ingest_knowledge_base(
             docs.extend(se_client.fetch_as_documents(q, max_results=settings.stackexchange_max_results))
 
     if force_reindex:
-        vector_store.reset_collection()
+        store.reset_index()  # type: ignore[attr-defined]
         existing_hashes = {}
     else:
-        existing_hashes = vector_store.get_indexed_document_hashes()
+        store.ensure_index()  # type: ignore[attr-defined]
+        existing_hashes = store.get_indexed_document_hashes()  # type: ignore[attr-defined]
 
     stats = IngestionStats()
     seen_doc_ids: set[str] = set()
@@ -74,7 +72,7 @@ def ingest_knowledge_base(
             chunk_size_tokens=settings.chunk_size_tokens,
             chunk_overlap_tokens=settings.chunk_overlap_tokens,
         )
-        written = vector_store.upsert_document_chunks(doc_id, chunks)
+        written = store.upsert_document_chunks(doc_id, chunks)  # type: ignore[attr-defined]
         stats.total_chunks_written += written
 
         if prev_hash is None:
@@ -84,14 +82,23 @@ def ingest_knowledge_base(
 
     if sync_deletions:
         for old_doc_id in set(existing_hashes.keys()) - seen_doc_ids:
-            vector_store.delete_document(old_doc_id)
+            store.delete_document(old_doc_id)  # type: ignore[attr-defined]
             stats.deleted += 1
 
+    logger.info(
+        "azure_search_ingestion_completed",
+        added=stats.added,
+        updated=stats.updated,
+        skipped=stats.skipped,
+        deleted=stats.deleted,
+        total_chunks_written=stats.total_chunks_written,
+        index_total_chunks=store.count_chunks(),  # type: ignore[attr-defined]
+    )
     return stats
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Ingest bilingual IT KB documents into ChromaDB.")
+    parser = argparse.ArgumentParser(description="Ingest bilingual IT KB documents into Azure AI Search.")
     parser.add_argument(
         "--kb-dir",
         type=Path,
@@ -101,7 +108,7 @@ def main() -> None:
     parser.add_argument(
         "--no-sync-deletions",
         action="store_true",
-        help="Do not delete documents from ChromaDB that are missing from disk.",
+        help="Do not delete documents from Azure AI Search that are missing from disk.",
     )
     parser.add_argument(
         "--force",
@@ -112,7 +119,7 @@ def main() -> None:
         "--superuser-query",
         action="append",
         default=[],
-        help="Optional Super User search query to fetch and ingest accepted Q&As into ChromaDB.",
+        help="Optional Super User search query to fetch and ingest accepted Q&As into Azure AI Search.",
     )
     args = parser.parse_args()
 

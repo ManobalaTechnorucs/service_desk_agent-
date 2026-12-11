@@ -10,7 +10,7 @@ from config import Settings
 from rag.embeddings import DeterministicTestEmbeddingProvider
 from rag.reranker import DocumentReranker
 from rag.retriever import HybridRetriever
-from rag.vector_store import ChromaVectorStore
+from rag.azure_search_store import InMemoryVectorStore
 from schemas.issue_schema import ExtractedIssue
 from tools.knowledge_search import KnowledgeSearchTool
 
@@ -65,9 +65,7 @@ def test_stackexchange_client_parses_accepted_answers() -> None:
 
 
 def test_knowledge_search_falls_back_to_superuser_when_local_kb_empty(tmp_path: Path) -> None:
-    store = ChromaVectorStore(
-        persist_directory=tmp_path / "chroma",
-        collection_name="empty_su_test",
+    store = InMemoryVectorStore(
         embedding_provider=DeterministicTestEmbeddingProvider(),
     )
     se_mock = MagicMock(spec=StackExchangeClient)

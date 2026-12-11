@@ -27,11 +27,11 @@ from api_clients.llm_client import LLMClient
 from api_clients.mock_ticket_client import MockTicketClient
 from config import get_settings
 from database.conversation_store import ConversationStore
+from rag.azure_search_store import AzureAISearchStore
 from rag.embeddings import create_embedding_provider
 from rag.reranker import DocumentReranker
 from rag.retriever import HybridRetriever
 from rag.solution_validator import SolutionValidator
-from rag.vector_store import ChromaVectorStore
 from services.conversation_service import ConversationService
 from services.ticket_service import TicketService
 from tests.eval_dataset_70 import EVAL_QUESTIONS_70
@@ -68,11 +68,7 @@ async def build_test_cases(limit: int | None = None) -> tuple[list[LLMTestCase],
     cfg = get_settings()
     llm_client = LLMClient(cfg)
     embedding_provider = create_embedding_provider(cfg)
-    vector_store = ChromaVectorStore(
-        persist_directory=cfg.chroma_db_path,
-        collection_name=cfg.chroma_collection,
-        embedding_provider=embedding_provider,
-    )
+    vector_store = AzureAISearchStore.from_settings(cfg, embedding_provider)
     retriever = HybridRetriever(vector_store=vector_store)
     reranker = DocumentReranker()
     knowledge_tool = KnowledgeSearchTool(

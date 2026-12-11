@@ -13,11 +13,11 @@ from agents.service_desk_agent import ServiceDeskAgent
 from api_clients.mock_ticket_client import MockTicketClient
 from config import Settings
 from database.conversation_store import ConversationStore
+from rag.azure_search_store import InMemoryVectorStore
 from rag.embeddings import DeterministicTestEmbeddingProvider
 from rag.reranker import DocumentReranker
 from rag.retriever import HybridRetriever
 from rag.solution_validator import SolutionValidator
-from rag.vector_store import ChromaVectorStore
 from schemas.ticket_schema import TicketLifecycleState
 from services.conversation_service import ConversationService
 from services.ticket_service import TicketService
@@ -27,13 +27,11 @@ from tools.ticket_creation import TicketCreationTool
 
 def _build_confirmation_agent(tmp_path: Path, *, simulate_failure: bool = False) -> tuple[ServiceDeskAgent, MockTicketClient]:
     settings = Settings(
-        chroma_db_path=tmp_path / "chroma",
-        chroma_collection="confirm_kb",
         database_url=f"sqlite:///{(tmp_path / 'confirm.db').as_posix()}",
         min_relevance_threshold=0.35,
     )
     provider = DeterministicTestEmbeddingProvider()
-    store = ChromaVectorStore(settings.chroma_db_path, settings.chroma_collection, provider)
+    store = InMemoryVectorStore(provider)
     mock_client = MockTicketClient(simulate_failure=simulate_failure)
 
     agent = ServiceDeskAgent(

@@ -3,8 +3,7 @@ __pycache__/
 *.py[cod]
 *$py.class
 .env
-data/chroma_db/
-data/*.db
+data/
 .pytest_cache/
 .deepeval/
 *.log

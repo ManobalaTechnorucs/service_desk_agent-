@@ -11,7 +11,13 @@ import structlog
 from agents.language_handler import detect_language, resolve_preferred_language
 from prompts.issue_extraction import ISSUE_EXTRACTION_SYSTEM_PROMPT
 from rag.text_extractor import normalize_for_search
-from schemas.issue_schema import ConversationState, ExtractedIssue, LanguageCode, MessageIntent
+from schemas.issue_schema import (
+    ConversationState,
+    ConversationTransition,
+    ExtractedIssue,
+    LanguageCode,
+    MessageIntent,
+)
 from schemas.ticket_schema import TicketLifecycleState
 
 if TYPE_CHECKING:
@@ -181,7 +187,9 @@ class IssueUnderstandingService:
         context = {
             "user_message": user_message,
             "previous_preferred_language": state.preferred_language,
-            "current_issue": state.current_issue,
+            "previous_issue": state.current_issue,
+            "previous_device": state.device,
+            "previous_application": state.application,
             "awaiting_resolution_confirmation": state.awaiting_resolution_confirmation,
             "pending_clarification": state.pending_clarification,
             "pending_ticket_confirmation": has_pending_confirmation,
@@ -194,7 +202,34 @@ class IssueUnderstandingService:
         data = json.loads(raw_json)
         data.setdefault("detected_language", detected_lang.value)
         data.setdefault("preferred_response_language", preferred_lang)
-        return ExtractedIssue(**data)
+        issue = ExtractedIssue(**data)
+
+        # Anti-contamination guardrail: if the issue is ambiguous or a new topic, never carry over prior topic
+        if issue.intent == MessageIntent.IT_ISSUE:
+            if issue.is_ambiguous and not state.pending_clarification:
+                issue.transition_type = ConversationTransition.AMBIGUOUS_ISSUE
+            if issue.transition_type in {ConversationTransition.NEW_ISSUE, ConversationTransition.AMBIGUOUS_ISSUE}:
+                if state.current_issue:
+                    issue.is_new_topic = True
+        elif issue.intent == MessageIntent.FOLLOW_UP_RESOLVED:
+            issue.transition_type = ConversationTransition.ISSUE_RESOLUTION
+        elif issue.intent == MessageIntent.FOLLOW_UP_FAILED:
+            issue.transition_type = ConversationTransition.FOLLOW_UP_EXISTING
+        elif issue.intent == MessageIntent.CLARIFICATION_ANSWER:
+            issue.transition_type = ConversationTransition.ADDITIONAL_INFO_EXISTING
+        elif issue.intent in {
+            MessageIntent.TICKET_CREATE_REQUEST,
+            MessageIntent.TICKET_CONFIRM,
+            MessageIntent.TICKET_EDIT,
+            MessageIntent.TICKET_CANCEL,
+            MessageIntent.TICKET_AMBIGUOUS,
+            MessageIntent.TICKET_STATUS_INQUIRY,
+        }:
+            issue.transition_type = ConversationTransition.TICKET_ESCALATION
+        elif issue.intent in {MessageIntent.GREETING_OR_CASUAL, MessageIntent.NON_IT_UNRELATED, MessageIntent.PROMPT_INJECTION}:
+            issue.transition_type = ConversationTransition.GENERAL_CONVERSATION
+
+        return issue
 
     def _analyze_deterministic(
         self,
@@ -357,21 +392,28 @@ class IssueUnderstandingService:
 
         # 4. Check if user is introducing a new IT topic while awaiting confirmation/clarification
         introduces_new_issue = bool(matched_en_queries or application or error_codes)
-        is_new_topic = False
+        is_explicit_followup_word = any(
+            marker in norm for marker in ["still", "same issue", "already tried", "didn't work", "did not work", "لسه", "ما زال", "ما نفع", "نفس المشكلة", "جربت", "لم تحل"]
+        )
+        is_new_topic = bool(state.current_issue and introduces_new_issue and not is_explicit_followup_word)
 
         if state.awaiting_resolution_confirmation:
             if any(re.search(pat, norm, re.IGNORECASE) for pat in _RESOLVED_PATTERNS) and not introduces_new_issue:
                 return ExtractedIssue(
                     intent=MessageIntent.FOLLOW_UP_RESOLVED,
+                    transition_type=ConversationTransition.ISSUE_RESOLUTION,
                     detected_language=detected_lang,
                     preferred_response_language=preferred_lang,  # type: ignore[arg-type]
                     normalized_issue=state.current_issue or user_message.strip(),
                 )
-            if any(re.search(pat, norm, re.IGNORECASE) for pat in _FAILED_PATTERNS) and not (
-                introduces_new_issue and ("actually" in norm or "also" in norm or "ايضا" in norm or "مشكلة اخرى" in norm)
+            if (
+                any(re.search(pat, norm, re.IGNORECASE) for pat in _FAILED_PATTERNS)
+                and (not introduces_new_issue or is_explicit_followup_word)
+                and not re.search(r"(?i)\b(?:my\s+)?(?:system|device|machine|something|النظام|الجهاز)\b", norm)
             ):
                 return ExtractedIssue(
                     intent=MessageIntent.FOLLOW_UP_FAILED,
+                    transition_type=ConversationTransition.FOLLOW_UP_EXISTING,
                     detected_language=detected_lang,
                     preferred_response_language=preferred_lang,  # type: ignore[arg-type]
                     normalized_issue=state.current_issue or user_message.strip(),
@@ -389,6 +431,7 @@ class IssueUnderstandingService:
                 combined_issue = f"{state.current_issue or ''} - {user_message.strip()}".strip(" -")
                 return ExtractedIssue(
                     intent=MessageIntent.CLARIFICATION_ANSWER,
+                    transition_type=ConversationTransition.ADDITIONAL_INFO_EXISTING,
                     detected_language=detected_lang,
                     preferred_response_language=preferred_lang,  # type: ignore[arg-type]
                     normalized_issue=combined_issue,
@@ -403,14 +446,25 @@ class IssueUnderstandingService:
                     is_new_topic=False,
                 )
 
-        # 6. Ambiguity check (only when message has zero actionable IT context)
+        # 6. Ambiguity check (only when current message has zero actionable IT context)
         vague_phrases = {
             "it is not working", "its not working", "not working", "help me", "i have an issue",
-            "i have a problem", "something is broken", "لا يعمل", "عندي مشكلة", "ساعدني", "مش شغال",
+            "i have a problem", "something is broken", "my system is broken", "system is broken",
+            "لا يعمل", "عندي مشكلة", "ساعدني", "مش شغال", "النظام معطل", "الجهاز خربان",
         }
-        has_context = bool(matched_en_queries or application or device or error_codes or state.device or state.application)
-        if stripped in vague_phrases or (len(stripped.split()) <= 3 and not has_context):
-            if state.device or state.application:
+        is_vague_generic = bool(
+            re.search(
+                r"(?i)^(?:my\s+)?(?:system|device|machine|thing|something|it|النظام|الجهاز|الكمبيوتر)\s+(?:is\s+)?(?:broken|not\s+working|down|having\s+issues?|معطل|خربان|لا\s+يعمل|مش\s+شغال)$",
+                stripped,
+            )
+        )
+        has_current_actionable = bool(matched_en_queries or application or device or error_codes)
+        if not has_current_actionable and (
+            stripped in vague_phrases or is_vague_generic or len(stripped.split()) <= 3
+        ):
+            if state.current_issue:
+                is_new_topic = True
+            if not state.current_issue and (state.device or state.application):
                 clarification = (
                     "ما هي الأعراض أو رسالة الخطأ التي تظهر لك؟"
                     if preferred_lang == "ar"
@@ -419,13 +473,14 @@ class IssueUnderstandingService:
                 missing = ["symptoms"]
             else:
                 clarification = (
-                    "ما هو الجهاز أو التطبيق الذي تواجه المشكلة فيه؟"
+                    "ما هو الجهاز أو التطبيق المتأثر وما الأعراض التي تظهر لك؟"
                     if preferred_lang == "ar"
-                    else "Which device or application is affected?"
+                    else "Which device or application is affected, and what symptoms are you seeing?"
                 )
                 missing = ["device_or_application"]
             return ExtractedIssue(
                 intent=MessageIntent.IT_ISSUE,
+                transition_type=ConversationTransition.AMBIGUOUS_ISSUE,
                 detected_language=detected_lang,
                 preferred_response_language=preferred_lang,  # type: ignore[arg-type]
                 normalized_issue=user_message.strip(),
@@ -440,6 +495,7 @@ class IssueUnderstandingService:
 
         return ExtractedIssue(
             intent=MessageIntent.IT_ISSUE,
+            transition_type=ConversationTransition.NEW_ISSUE,
             detected_language=detected_lang,
             preferred_response_language=preferred_lang,  # type: ignore[arg-type]
             normalized_issue=en_query if detected_lang == LanguageCode.ENGLISH else user_message.strip(),

@@ -19,7 +19,7 @@ COPY . .
 COPY --from=frontend-builder /app/frontend/dist ./frontend/dist
 
 RUN useradd --create-home --shell /bin/bash appuser \
-    && mkdir -p /app/data/chroma_db \
+    && mkdir -p /app/data \
     && chown -R appuser:appuser /app
 
 USER appuser

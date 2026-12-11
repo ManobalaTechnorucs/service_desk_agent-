@@ -30,7 +30,6 @@ INCLUDE_DIRS = [
     "teams",
     "tools",
     "frontend/dist",
-    "data/chroma_db",
 ]
 
 

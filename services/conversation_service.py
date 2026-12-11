@@ -56,12 +56,5 @@ class ConversationService:
 
     def reset_topic_for_new_issue(self, state: ConversationState) -> ConversationState:
         """Clear previous issue-specific tracking when user switches to a new IT issue."""
-        state.current_issue = None
-        state.normalized_issue = None
-        state.retrieved_document_ids = []
-        state.suggested_steps = []
-        state.awaiting_resolution_confirmation = False
-        state.solution_worked = None
-        state.pending_clarification = None
-        state.pending_missing_fields = []
+        state.reset_issue_context()
         return state

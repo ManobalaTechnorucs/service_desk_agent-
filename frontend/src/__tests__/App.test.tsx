@@ -34,7 +34,7 @@ describe("IT Service Desk React UI", () => {
     expect(screen.getByText("مرحباً! كيف يمكنني مساعدتك اليوم؟")).toBeInTheDocument();
   });
 
-  it("displays solution card with source link and handles ticket confirmation flow", async () => {
+  it("displays solution card without source links and handles ticket confirmation flow", async () => {
     vi.mocked(api.sendChatMessage)
       .mockResolvedValueOnce({
         reply: "1. Restart your laptop.",
@@ -95,7 +95,8 @@ describe("IT Service Desk React UI", () => {
     render(<App />);
     fireEvent.click(screen.getByText("My laptop is running slowly."));
 
-    expect(await screen.findByText("Slow Laptop Fix")).toBeInTheDocument();
+    expect(await screen.findByText("Restart your laptop.")).toBeInTheDocument();
+    expect(screen.queryByText("Slow Laptop Fix")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Issue Resolved/i })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /Still Not Working/i }));
